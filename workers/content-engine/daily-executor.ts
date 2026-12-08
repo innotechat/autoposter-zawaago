@@ -2,10 +2,11 @@ import type { ContentJob, JobStatus, PostPlan, ReelPlan, UnifiedContentPlan } fr
 import { evaluateContentQuality } from "./quality-gate";
 import { buildImagePrompt } from "./prompt-engine";
 import { getOrCreateJobForPlan, transitionJobState } from "./job-orchestrator";
-import { ensureRollingPlans, updatePlan, getPlanById } from "./autonomous-planner";
+import { ensureRollingPlans, getAuthoritativePlan, syncPlansWithD1, updatePlan } from "./autonomous-planner";
 import {
   claimPlanForStageD1,
   getPlanFromD1,
+  loadPendingPostPlansFromD1,
   loadPlansFromD1,
   recoverStaleGeneratingPlansD1,
   saveQualityCheckToD1,
@@ -90,11 +91,8 @@ export async function executePlanItem(
   env: any,
   options: ExecutionOptions = {}
 ): Promise<ExecutionResult> {
-  // 1. Retrieve plan from memory or D1
-  let plan = getPlanById(planId);
-  if (!plan && env.DB) {
-    plan = await getPlanFromD1(planId, env.DB);
-  }
+  // 1. Retrieve authoritative plan (prefer D1 when bound to avoid stale warm-isolate caches)
+  const plan = await getAuthoritativePlan(planId, env.DB);
   if (!plan) {
     return {
       ok: false,
@@ -429,7 +427,8 @@ async function executePostPlan(
         createdAt: new Date().toISOString()
       };
       await env.ASSETS.put(`schedules/${plan.id}.json`, JSON.stringify(scheduleRecord), {
-        httpMetadata: { contentType: "application/json", cacheControl: "no-store" }
+        httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+        customMetadata: { status: "scheduled", scheduledAt: String(plan.scheduledFor) }
       });
     }
 
@@ -553,7 +552,8 @@ async function executeReelPlan(
           createdAt: new Date().toISOString()
         };
         await env.ASSETS.put(`schedules/${plan.id}.json`, JSON.stringify(scheduleRecord), {
-          httpMetadata: { contentType: "application/json", cacheControl: "no-store" }
+          httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+          customMetadata: { status: "scheduled", scheduledAt: String(plan.scheduledFor) }
         });
       } catch (schedErr) {
         console.warn("Scheduler Reel save warning:", schedErr);
@@ -725,7 +725,10 @@ async function publishPostToFacebook(
             facebookPostId: fbPostId,
             error: undefined
           }),
-          { httpMetadata: { contentType: "application/json", cacheControl: "no-store" } }
+          {
+            httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+            customMetadata: { status: "published", scheduledAt: String(rec.scheduledAt || plan.scheduledFor) }
+          }
         );
       }
     } catch (schedSyncErr) {
@@ -992,6 +995,9 @@ export async function processContentEngineCron(
 
   const nowIso = now.toISOString();
   const recoveredLocks = await recoverStaleGeneratingPlansD1(env.DB, 10);
+  if (recoveredLocks > 0 && env.DB) {
+    await syncPlansWithD1(env.DB);
+  }
   const rolling = await ensureRollingPlans(env, settings.autoPlanRollingDays);
 
   let processedPosts = 0;
@@ -1001,11 +1007,11 @@ export async function processContentEngineCron(
   let cronError = "";
 
   try {
-    const allPlans = env.DB ? await loadPlansFromD1(env.DB) : [];
+    const allPlans = env.DB ? await loadPendingPostPlansFromD1(env.DB, 20) : [];
     const preGenMs = (settings.preGenerateMinutes || 30) * 60_000;
     const maxGracePastMs = 12 * 60 * 60_000; // Do not auto-fire posts older than 12 hours past schedule
     const nowMs = now.getTime();
-    const publicOrigin = await resolvePublicOrigin(env);
+    let publicOrigin: string | undefined;
 
     // Strictly POST items; REEL items remain untouched per user instruction
     const eligiblePosts = allPlans
@@ -1019,7 +1025,11 @@ export async function processContentEngineCron(
         // Pre-generate within [scheduledFor - 30m .. scheduledFor + 12h]
         return schedMs - nowMs <= preGenMs && nowMs - schedMs <= maxGracePastMs;
       })
-      .slice(0, 2); // Process up to 2 posts per cron minute to stay comfortably within Worker CPU/subrequest budgets
+      .slice(0, 2); // Process up to 2 posts per cron cycle to stay comfortably within Worker CPU/subrequest budgets
+
+    if (eligiblePosts.length > 0) {
+      publicOrigin = await resolvePublicOrigin(env);
+    }
 
     for (const plan of eligiblePosts) {
       const claimed = await claimPlanForStageD1(
@@ -1048,12 +1058,24 @@ export async function processContentEngineCron(
     cronError = sanitizeHistoryError(err instanceof Error ? err.message : String(err));
   }
 
-  const summary = `IST ${getIstDateString(now)}: planned=${rolling.plansCreated}, processed=${processedPosts}, scheduled=${scheduledPosts}, published=${publishedPosts}, failed=${failedPosts}`;
-  await saveEngineSettings(env, {
-    lastCronRunAt: nowIso,
-    lastCronSummary: summary,
-    lastCronError: cronError || undefined
-  });
+  const lastRunMs = settings.lastCronRunAt ? new Date(settings.lastCronRunAt).getTime() : 0;
+  const shouldPersistHeartbeat =
+    rolling.plansCreated > 0 ||
+    processedPosts > 0 ||
+    recoveredLocks > 0 ||
+    Boolean(cronError) ||
+    Boolean(settings.lastCronError) ||
+    !Number.isFinite(lastRunMs) ||
+    now.getTime() - lastRunMs >= 60 * 60_000;
+
+  if (shouldPersistHeartbeat) {
+    const summary = `IST ${getIstDateString(now)}: planned=${rolling.plansCreated}, processed=${processedPosts}, scheduled=${scheduledPosts}, published=${publishedPosts}, failed=${failedPosts}`;
+    await saveEngineSettings(env, {
+      lastCronRunAt: nowIso,
+      lastCronSummary: summary,
+      lastCronError: cronError || undefined
+    });
+  }
 
   return {
     recoveredLocks,

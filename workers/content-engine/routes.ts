@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import {
   generateDailyPlan,
   generateTenDayPlan,
-  getPlanById,
+  getAuthoritativePlan,
   isAutomationEnabledPersisted,
   listPlans,
   setAutomationEnabledPersisted,
@@ -15,7 +15,7 @@ import { getMemoryStats, searchMemory } from "./content-memory";
 import { deriveStrategyRecommendations } from "./performance-intelligence";
 import { listJobs } from "./job-orchestrator";
 import { buildCaptionPrompt, buildImagePrompt } from "./prompt-engine";
-import { ensureContentEngineTables, getPlanFromD1, loadJobsFromD1, updatePlanInD1 } from "./db";
+import { ensureContentEngineTables, loadJobsFromD1, updatePlanInD1 } from "./db";
 import { executeDailyQueue, executePlanItem, processContentEngineCron } from "./daily-executor";
 import {
   capturePublicOrigin,
@@ -249,10 +249,7 @@ contentEngineRoutes.get("/content-engine/plans", async (c) => {
  */
 contentEngineRoutes.get("/content-engine/plans/:id", async (c) => {
   const id = c.req.param("id");
-  let plan = getPlanById(id);
-  if (!plan && c.env.DB) {
-    plan = await getPlanFromD1(id, c.env.DB);
-  }
+  const plan = await getAuthoritativePlan(id, c.env.DB);
   if (!plan) return c.json({ ok: false, error: "Plan not found" }, 404);
 
   let captionPrompt = "";
@@ -278,8 +275,7 @@ contentEngineRoutes.get("/content-engine/plans/:id", async (c) => {
  */
 contentEngineRoutes.post("/content-engine/plans/:id/approve", async (c) => {
   const id = c.req.param("id");
-  let plan = getPlanById(id);
-  if (!plan && c.env.DB) plan = await getPlanFromD1(id, c.env.DB);
+  const plan = await getAuthoritativePlan(id, c.env.DB);
   if (!plan) return c.json({ ok: false, error: "Plan not found" }, 404);
 
   const updated = updatePlan(id, { status: "APPROVED", errorMessage: undefined });
@@ -292,8 +288,7 @@ contentEngineRoutes.post("/content-engine/plans/:id/approve", async (c) => {
  */
 contentEngineRoutes.post("/content-engine/plans/:id/regenerate", async (c) => {
   const id = c.req.param("id");
-  let plan = getPlanById(id);
-  if (!plan && c.env.DB) plan = await getPlanFromD1(id, c.env.DB);
+  const plan = await getAuthoritativePlan(id, c.env.DB);
   if (!plan) return c.json({ ok: false, error: "Plan not found" }, 404);
 
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -320,8 +315,7 @@ contentEngineRoutes.post("/content-engine/plans/:id/regenerate", async (c) => {
  */
 contentEngineRoutes.post("/content-engine/plans/:id/reschedule", async (c) => {
   const id = c.req.param("id");
-  let plan = getPlanById(id);
-  if (!plan && c.env.DB) plan = await getPlanFromD1(id, c.env.DB);
+  const plan = await getAuthoritativePlan(id, c.env.DB);
   if (!plan) return c.json({ ok: false, error: "Plan not found" }, 404);
 
   const body = (await c.req.json().catch(() => ({}))) as { scheduledFor?: string };
@@ -338,7 +332,10 @@ contentEngineRoutes.post("/content-engine/plans/:id/reschedule", async (c) => {
           await c.env.ASSETS.put(
             `schedules/${id}.json`,
             JSON.stringify({ ...rec, scheduledAt: body.scheduledFor, status: "scheduled", nextRetryAt: undefined, error: undefined }),
-            { httpMetadata: { contentType: "application/json", cacheControl: "no-store" } }
+            {
+              httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+              customMetadata: { status: "scheduled", scheduledAt: String(body.scheduledFor) }
+            }
           );
         }
       }
@@ -354,8 +351,7 @@ contentEngineRoutes.post("/content-engine/plans/:id/reschedule", async (c) => {
  */
 contentEngineRoutes.post("/content-engine/plans/:id/cancel", async (c) => {
   const id = c.req.param("id");
-  let plan = getPlanById(id);
-  if (!plan && c.env.DB) plan = await getPlanFromD1(id, c.env.DB);
+  const plan = await getAuthoritativePlan(id, c.env.DB);
   if (!plan) return c.json({ ok: false, error: "Plan not found" }, 404);
 
   const updated = updatePlan(id, { status: "CANCELLED" });
@@ -369,7 +365,10 @@ contentEngineRoutes.post("/content-engine/plans/:id/cancel", async (c) => {
           await c.env.ASSETS.put(
             `schedules/${id}.json`,
             JSON.stringify({ ...rec, status: "cancelled" }),
-            { httpMetadata: { contentType: "application/json", cacheControl: "no-store" } }
+            {
+              httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+              customMetadata: { status: "cancelled", scheduledAt: String(rec.scheduledAt || "") }
+            }
           );
         }
       }

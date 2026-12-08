@@ -5,7 +5,7 @@
   "main": "./workers/app.ts",
   "upload_source_maps": true,
   "observability": { "enabled": true },
-  "triggers": { "crons": ["* * * * *"] },
+  "triggers": { "crons": ["*/15 * * * *"] },
   "ai": { "binding": "AI" },
   "r2_buckets": [
     {

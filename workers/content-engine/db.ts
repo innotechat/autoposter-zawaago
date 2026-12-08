@@ -7,6 +7,17 @@ export async function ensureContentEngineTables(db?: D1DatabaseLike): Promise<bo
   if (!db || tablesInitialized) return true;
 
   try {
+    // Fast probe on cold isolates so we skip 28 DDL statements once schema already exists
+    const probeOk = await db
+      .prepare("SELECT p.processing_started_at, s.id FROM content_settings s LEFT JOIN content_plans p ON 1=0 LIMIT 1")
+      .first()
+      .then(() => true)
+      .catch(() => false);
+    if (probeOk) {
+      tablesInitialized = true;
+      return true;
+    }
+
     // Execute atomic DDL statements to avoid multi-statement parse errors in Cloudflare D1
     await db
       .prepare(
@@ -362,6 +373,47 @@ export async function loadPlansFromD1(db?: D1DatabaseLike, brand?: string, statu
   }
 }
 
+export async function loadPendingPostPlansFromD1(db?: D1DatabaseLike, limit = 20): Promise<any[]> {
+  if (!db) return [];
+  try {
+    const res = await db
+      .prepare(
+        `SELECT plan_json, status, quality_score, generated_caption, generated_media_url, facebook_post_id, published_at, retry_count, next_retry_at, error_message, processing_started_at
+         FROM content_plans
+         WHERE format = 'POST'
+           AND status IN ('PLANNED', 'APPROVED', 'RETRYING', 'READY')
+           AND (facebook_post_id IS NULL OR facebook_post_id = '')
+         ORDER BY scheduled_for ASC
+         LIMIT ?`
+      )
+      .bind(limit)
+      .all();
+    const plans: any[] = [];
+    for (const row of res.results || []) {
+      if (row.plan_json) {
+        try {
+          const parsed = JSON.parse(row.plan_json as string);
+          if (row.status) parsed.status = row.status;
+          if (row.quality_score) parsed.qualityScore = row.quality_score;
+          if (row.generated_caption) parsed.generatedCaption = row.generated_caption;
+          if (row.generated_media_url) parsed.generatedImageUrl = row.generated_media_url;
+          if (row.facebook_post_id) parsed.facebookPostId = row.facebook_post_id;
+          if (row.published_at) parsed.publishedAt = row.published_at;
+          if (row.retry_count !== undefined && row.retry_count !== null) parsed.retryCount = Number(row.retry_count);
+          if (row.next_retry_at) parsed.nextRetryAt = row.next_retry_at;
+          if (row.error_message) parsed.errorMessage = row.error_message;
+          if (row.processing_started_at) parsed.processingStartedAt = row.processing_started_at;
+          plans.push(parsed);
+        } catch (_) {}
+      }
+    }
+    return plans;
+  } catch (err) {
+    console.warn("loadPendingPostPlansFromD1 warning:", err);
+    return [];
+  }
+}
+
 export async function getPlanFromD1(id: string, db?: D1DatabaseLike): Promise<any | null> {
   if (!db) return null;
   try {
@@ -431,6 +483,33 @@ export async function hasPlanForBrandFormatDateD1(
     console.warn("hasPlanForBrandFormatDateD1 warning:", err);
     return false;
   }
+}
+
+export async function loadExistingPlanSlotKeysFromD1(
+  minDateStr: string,
+  db?: D1DatabaseLike
+): Promise<Set<string>> {
+  const keys = new Set<string>();
+  if (!db) return keys;
+  try {
+    const res = await db
+      .prepare(
+        `SELECT LOWER(brand) AS brand_lower, format, substr(scheduled_for, 1, 10) AS date_str
+         FROM content_plans
+         WHERE scheduled_for >= ?
+           AND status NOT IN ('CANCELLED', 'FAILED')`
+      )
+      .bind(`${minDateStr}T00:00:00`)
+      .all<{ brand_lower: string; format: string; date_str: string }>();
+    for (const row of res.results || []) {
+      if (row.brand_lower && row.format && row.date_str) {
+        keys.add(`${row.brand_lower}|${row.format}|${row.date_str}`);
+      }
+    }
+  } catch (err) {
+    console.warn("loadExistingPlanSlotKeysFromD1 warning:", err);
+  }
+  return keys;
 }
 
 export async function claimPlanForStageD1(

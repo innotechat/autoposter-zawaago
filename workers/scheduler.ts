@@ -86,7 +86,11 @@ function key(id: string) {
 async function save(env: Env, record: ScheduleRecord) {
   if (!env.ASSETS) throw new ScheduleValidationError("Asset storage is not configured.", 503);
   await env.ASSETS.put(key(record.id), JSON.stringify(record), {
-    httpMetadata: { contentType: "application/json", cacheControl: "no-store" }
+    httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+    customMetadata: {
+      status: record.status,
+      scheduledAt: record.scheduledAt
+    }
   });
 }
 
@@ -97,12 +101,17 @@ async function read(env: Env, id: string) {
   return object.json<ScheduleRecord>();
 }
 
-async function listAllScheduleObjects(assets: R2Bucket): Promise<R2Object[]> {
+async function listAllScheduleObjects(assets: R2Bucket, withCustomMetadata = false): Promise<R2Object[]> {
   const objects: R2Object[] = [];
   let cursor: string | undefined;
   let pages = 0;
   do {
-    const listed = await assets.list({ prefix: SCHEDULE_PREFIX, limit: 1000, cursor });
+    const listed = await assets.list({
+      prefix: SCHEDULE_PREFIX,
+      limit: 1000,
+      cursor,
+      ...(withCustomMetadata ? { include: ["customMetadata"] } : {})
+    });
     objects.push(...listed.objects);
     cursor = listed.truncated ? listed.cursor : undefined;
     pages += 1;
@@ -558,7 +567,11 @@ async function claimScheduledRecord(env: Env, objectKey: string, stored: R2Objec
   };
   const result = await env.ASSETS.put(objectKey, JSON.stringify(claimed), {
     onlyIf: { etagMatches: stored.etag },
-    httpMetadata: { contentType: "application/json", cacheControl: "no-store" }
+    httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+    customMetadata: {
+      status: claimed.status,
+      scheduledAt: claimed.scheduledAt
+    }
   });
   return !!result;
 }
@@ -575,7 +588,11 @@ async function recoverStaleProcessing(env: Env, objectKey: string, stored: R2Obj
   };
   const result = await env.ASSETS.put(objectKey, JSON.stringify(recovered), {
     onlyIf: { etagMatches: stored.etag },
-    httpMetadata: { contentType: "application/json", cacheControl: "no-store" }
+    httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+    customMetadata: {
+      status: recovered.status,
+      scheduledAt: recovered.scheduledAt
+    }
   });
   return !!result;
 }
@@ -595,8 +612,18 @@ async function processSingleScheduledObject(
   }
 
   if (await recoverStaleProcessing(env, objectKey, stored, record, now)) return "skipped";
-  if (record.status !== "scheduled") return "skipped";
-  if (new Date(record.scheduledAt).getTime() > now.getTime()) return "skipped";
+  if (record.status !== "scheduled") {
+    if (!stored.customMetadata?.status) {
+      await save(env, record).catch(() => {});
+    }
+    return "skipped";
+  }
+  if (new Date(record.scheduledAt).getTime() > now.getTime()) {
+    if (!stored.customMetadata?.status) {
+      await save(env, record).catch(() => {});
+    }
+    return "skipped";
+  }
   if (record.nextRetryAt && new Date(record.nextRetryAt).getTime() > now.getTime()) return "skipped";
 
   const claimed = await claimScheduledRecord(env, objectKey, stored, record, now);
@@ -872,14 +899,30 @@ async function processSingleScheduledObject(
 
 export async function processDueSchedules(env: Env, now = new Date(), requestOrigin?: string) {
   if (!env.ASSETS) return { processed: 0, published: 0, retrying: 0, failed: 0 };
+  const objects = await listAllScheduleObjects(env.ASSETS, true);
+  const nowMs = now.getTime();
+  const candidates = objects.filter((object) => {
+    const status = object.customMetadata?.status;
+    if (status === "published" || status === "cancelled" || status === "failed") return false;
+    const schedAt = object.customMetadata?.scheduledAt;
+    if (status === "scheduled" && schedAt) {
+      const schedMs = new Date(schedAt).getTime();
+      if (Number.isFinite(schedMs) && schedMs > nowMs) return false;
+    }
+    return true;
+  });
+
+  if (candidates.length === 0) {
+    return { processed: 0, published: 0, retrying: 0, failed: 0 };
+  }
+
   if (env.DB) await ensureContentEngineTables(env.DB);
-  const objects = await listAllScheduleObjects(env.ASSETS);
   let processed = 0,
     published = 0,
     retrying = 0,
     failed = 0;
 
-  for (const object of objects) {
+  for (const object of candidates) {
     const stored = await env.ASSETS.get(object.key);
     if (!stored) continue;
     const outcome = await processSingleScheduledObject(env, object.key, stored, now, requestOrigin);

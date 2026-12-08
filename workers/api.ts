@@ -8,6 +8,7 @@ type Env = {
   PAGE_ID_ZAWAAGO: string;
   PAGE_ID_INNOTECH: string;
   ASSETS?: R2Bucket;
+  DB?: D1Database;
 };
 
 export const apiRoutes = new Hono<{ Bindings: Env }>();
@@ -204,20 +205,39 @@ async function persistHistory(env: Env, record: Parameters<typeof writeHistory>[
   }
 }
 
-apiRoutes.get("/autoposter/health", (c) => c.json({
-  status: "ok",
-  service: "Zawaago Autoposter",
-  mode: "production-ready",
-  graphVersion: GRAPH_VERSION,
-  aiConfigured: !!c.env.AI,
-  facebookTokenConfigured: !!(c.env.FB_TOKEN_ZAWAAGO || c.env.FB_TOKEN_INNOTECH),
-  zawaagoPageConfigured: !!c.env.PAGE_ID_ZAWAAGO,
-  innotechPageConfigured: !!c.env.PAGE_ID_INNOTECH,
-  zawaagoFacebookTokenConfigured: !!c.env.FB_TOKEN_ZAWAAGO,
-  innotechFacebookTokenConfigured: !!c.env.FB_TOKEN_INNOTECH,
-  imageStorageConfigured: !!c.env.ASSETS,
-  timestamp: new Date().toISOString(),
-}));
+apiRoutes.get("/autoposter/health", async (c) => {
+  let dbReachable = false;
+  let dbError = "";
+  let d1PlansCount: number | null = null;
+  if (c.env.DB) {
+    try {
+      await c.env.DB.prepare("SELECT 1").first();
+      dbReachable = true;
+      const row = await c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM content_plans").first<{ cnt?: number }>().catch(() => null);
+      if (row && typeof row.cnt === "number") d1PlansCount = row.cnt;
+    } catch (err) {
+      dbError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return c.json({
+    status: "ok",
+    service: "Zawaago Autoposter",
+    mode: "production-ready",
+    graphVersion: GRAPH_VERSION,
+    aiConfigured: !!c.env.AI,
+    facebookTokenConfigured: !!(c.env.FB_TOKEN_ZAWAAGO || c.env.FB_TOKEN_INNOTECH),
+    zawaagoPageConfigured: !!c.env.PAGE_ID_ZAWAAGO,
+    innotechPageConfigured: !!c.env.PAGE_ID_INNOTECH,
+    zawaagoFacebookTokenConfigured: !!c.env.FB_TOKEN_ZAWAAGO,
+    innotechFacebookTokenConfigured: !!c.env.FB_TOKEN_INNOTECH,
+    imageStorageConfigured: !!c.env.ASSETS,
+    dbConfigured: !!c.env.DB,
+    dbReachable,
+    ...(d1PlansCount !== null ? { d1PlansCount } : {}),
+    ...(dbError ? { dbError } : {}),
+    timestamp: new Date().toISOString(),
+  });
+});
 
 function inferAssetContentType(key: string, existing?: string): string {
   if (existing && existing.trim()) return existing;

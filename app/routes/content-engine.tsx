@@ -147,7 +147,7 @@ export default function ContentEngineDashboard() {
   const [brands, setBrands] = useState<BrandProfile[]>([]);
   const [selectedBrand, setSelectedBrand] = useState<"All" | "Zawaago" | "InnoTech">("All");
   const [formatFilter, setFormatFilter] = useState<"All" | "POST" | "REEL">("All");
-  const [selectedDayFilter, setSelectedDayFilter] = useState<number | "All">("All");
+  const [selectedDayFilter, setSelectedDayFilter] = useState<number | "All" | "today">("All");
   const [memorySearch, setMemorySearch] = useState("");
   const [memoryRecords, setMemoryRecords] = useState<MemoryRecord[]>([]);
   const [loading, setLoading] = useState(false);
@@ -179,19 +179,22 @@ export default function ContentEngineDashboard() {
     }
   }
 
-  async function loadPlans() {
+  async function loadPlans(): Promise<PlanItem[]> {
     setLoading(true);
     try {
       const res = await fetch("/api/content-engine/plans");
       const data: any = await res.json();
       if (data.ok) {
-        setPlans(data.plans || []);
+        const nextPlans = (data.plans || []) as PlanItem[];
+        setPlans(nextPlans);
+        return nextPlans;
       }
     } catch (e) {
       console.error(e);
     } finally {
       setLoading(false);
     }
+    return [];
   }
 
   async function loadJobs() {
@@ -368,10 +371,10 @@ export default function ContentEngineDashboard() {
           type: "success",
           message: data.message || `Item pipeline completed: ${data.status}`
         });
-        await loadPlans();
+        const freshPlans = await loadPlans();
         await loadJobs();
         if (selectedPlanDetail?.id === id) {
-          const updated = plans.find((p) => p.id === id);
+          const updated = freshPlans.find((p) => p.id === id);
           if (updated) setSelectedPlanDetail(updated);
         }
       } else {
@@ -402,8 +405,12 @@ export default function ContentEngineDashboard() {
           type: "success",
           message: data.message || "Job retry completed successfully."
         });
-        await loadPlans();
+        const freshPlans = await loadPlans();
         await loadJobs();
+        if (selectedPlanDetail && (selectedPlanDetail.id === id || selectedPlanDetail.id === data.planId)) {
+          const updated = freshPlans.find((p) => p.id === selectedPlanDetail.id);
+          if (updated) setSelectedPlanDetail(updated);
+        }
       } else {
         throw new Error(data.error || "Retry failed");
       }
@@ -445,16 +452,20 @@ export default function ContentEngineDashboard() {
     return plans.filter((p) => {
       if (selectedBrand !== "All" && p.brand.toLowerCase() !== selectedBrand.toLowerCase()) return false;
       if (formatFilter !== "All" && p.format !== formatFilter) return false;
-      if (selectedDayFilter !== "All" && p.dayIndex !== selectedDayFilter) return false;
+      if (selectedDayFilter === "today") {
+        if (!p.scheduledFor?.startsWith(todayIst)) return false;
+      } else if (selectedDayFilter !== "All" && p.dayIndex !== selectedDayFilter) {
+        return false;
+      }
       return true;
     });
-  }, [plans, selectedBrand, formatFilter, selectedDayFilter]);
+  }, [plans, selectedBrand, formatFilter, selectedDayFilter, todayIst]);
 
   // Statistics
   const stats = useMemo(() => {
     const published = plans.filter((p) => p.status === "PUBLISHED").length;
     const scheduled = plans.filter((p) => p.status === "SCHEDULED").length;
-    const ready = plans.filter((p) => p.status === "READY" || p.status === "APPROVED").length;
+    const ready = plans.filter((p) => p.status === "READY" || p.status === "APPROVED" || p.status === "SCHEDULED").length;
     const failed = plans.filter((p) => p.status === "FAILED").length;
     const total = plans.length;
     return { published, scheduled, ready, failed, total };
@@ -481,7 +492,7 @@ export default function ContentEngineDashboard() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <a href="/autoposter" className="icon-button text-[11px] font-semibold no-underline">
               <span>Main Studio</span>
             </a>
@@ -490,6 +501,9 @@ export default function ContentEngineDashboard() {
             </a>
             <a href="/schedule" className="icon-button text-[11px] font-semibold no-underline">
               <span>Schedules</span>
+            </a>
+            <a href="/history" className="icon-button text-[11px] font-semibold no-underline">
+              <span>History</span>
             </a>
             <button
               onClick={toggleAutomation}
@@ -662,7 +676,15 @@ export default function ContentEngineDashboard() {
                   {engineSettings?.lastCronRunAt && (
                     <span>
                       Last Cron:{" "}
-                      <strong>{new Date(engineSettings.lastCronRunAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</strong>
+                      <strong>
+                        {new Date(engineSettings.lastCronRunAt).toLocaleTimeString("en-IN", {
+                          timeZone: "Asia/Kolkata",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          hour12: true
+                        })}{" "}
+                        IST
+                      </strong>
                       {engineSettings.lastCronSummary ? ` (${engineSettings.lastCronSummary})` : ""}
                     </span>
                   )}
@@ -718,7 +740,17 @@ export default function ContentEngineDashboard() {
                       : "bg-white text-[#555] border-[#deddd9] hover:bg-[#f6f5f2]"
                   }`}
                 >
-                  All (10 Days)
+                  All ({plans.length})
+                </button>
+                <button
+                  onClick={() => setSelectedDayFilter("today")}
+                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border transition ${
+                    selectedDayFilter === "today"
+                      ? "bg-[#1b7a54] text-white border-[#1b7a54]"
+                      : "bg-[#edf8f3] text-[#1b7a54] border-[#bce2d0] hover:bg-[#dff3ea]"
+                  }`}
+                >
+                  Today (IST)
                 </button>
                 {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((d) => (
                   <button
@@ -917,9 +949,25 @@ export default function ContentEngineDashboard() {
                           )}
 
                           {plan.facebookPostId && (
-                            <div className="p-1.5 rounded bg-[#edf8f3] text-[10px] font-bold text-[#1b7a54] inline-flex items-center gap-1.5 border border-[#bce2d0]">
-                              <FacebookLogo size={12} weight="fill" />
-                              <span>Facebook ID: {plan.facebookPostId}</span>
+                            <div className="p-1.5 rounded bg-[#edf8f3] text-[10px] font-bold text-[#1b7a54] inline-flex flex-wrap items-center gap-2 border border-[#bce2d0]">
+                              <span className="inline-flex items-center gap-1">
+                                <FacebookLogo size={12} weight="fill" />
+                                <span>Facebook ID: {plan.facebookPostId}</span>
+                              </span>
+                              {plan.publishedAt && (
+                                <span className="font-medium text-[#166534]">
+                                  • Published{" "}
+                                  {new Date(plan.publishedAt).toLocaleString("en-IN", {
+                                    timeZone: "Asia/Kolkata",
+                                    day: "2-digit",
+                                    month: "short",
+                                    hour: "2-digit",
+                                    minute: "2-digit",
+                                    hour12: true
+                                  })}{" "}
+                                  IST
+                                </span>
+                              )}
                             </div>
                           )}
                         </div>
@@ -928,7 +976,7 @@ export default function ContentEngineDashboard() {
                       {/* Card Footer Actions */}
                       <div className="pt-3 mt-3 border-t border-[#f0efec] flex items-center justify-between gap-2">
                         <span className="text-[10px] text-[#888]">
-                          {scheduleDateStr} • {scheduleTimeStr} IST
+                          Scheduled: {scheduleDateStr} • {scheduleTimeStr} IST
                         </span>
 
                         <div className="flex items-center gap-1.5">
@@ -1349,8 +1397,42 @@ export default function ContentEngineDashboard() {
                   </div>
                 )}
 
-                <div className="pt-3 border-t border-[#f0efec] flex items-center justify-between">
-                  <span className="text-[11px] text-[#888]">Scheduled For: {selectedPlanDetail.scheduledFor}</span>
+                <div className="pt-3 border-t border-[#f0efec] flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] text-[#666] space-y-0.5">
+                    <div>
+                      Scheduled:{" "}
+                      <strong className="text-[#171717]">
+                        {new Date(selectedPlanDetail.scheduledFor).toLocaleString("en-IN", {
+                          timeZone: "Asia/Kolkata",
+                          day: "2-digit",
+                          month: "short",
+                          year: "numeric",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          hour12: true
+                        })}{" "}
+                        IST
+                      </strong>
+                    </div>
+                    {selectedPlanDetail.publishedAt && (
+                      <div className="text-[#1b7a54]">
+                        Published:{" "}
+                        <strong>
+                          {new Date(selectedPlanDetail.publishedAt).toLocaleString("en-IN", {
+                            timeZone: "Asia/Kolkata",
+                            day: "2-digit",
+                            month: "short",
+                            year: "numeric",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                            hour12: true
+                          })}{" "}
+                          IST
+                        </strong>
+                        {selectedPlanDetail.facebookPostId ? ` • FB ID: ${selectedPlanDetail.facebookPostId}` : ""}
+                      </div>
+                    )}
+                  </div>
                   {selectedPlanDetail.status !== "PUBLISHED" && (
                     <button
                       onClick={() => {

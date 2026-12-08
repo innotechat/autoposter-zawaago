@@ -149,6 +149,7 @@ export async function saveEngineSettings(
 
   cachedSettings = next;
 
+  let wroteD1 = false;
   if (env.DB) {
     try {
       await env.DB.prepare(
@@ -158,12 +159,19 @@ export async function saveEngineSettings(
       )
         .bind(JSON.stringify(next), next.updatedAt)
         .run();
+      wroteD1 = true;
     } catch (err) {
       console.warn("D1 saveEngineSettings warning:", err);
     }
   }
 
-  if (env.ASSETS) {
+  const coreConfigChanged =
+    next.automationEnabled !== current.automationEnabled ||
+    next.autoPlanRollingDays !== current.autoPlanRollingDays ||
+    next.preGenerateMinutes !== current.preGenerateMinutes ||
+    next.publicOrigin !== current.publicOrigin;
+
+  if (env.ASSETS && (!wroteD1 || coreConfigChanged)) {
     try {
       await env.ASSETS.put(SETTINGS_R2_KEY, JSON.stringify(next), {
         httpMetadata: { contentType: "application/json", cacheControl: "no-store" }

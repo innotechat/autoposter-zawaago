@@ -23,6 +23,7 @@ import { createContentJob } from "./job-orchestrator";
 import {
   getPlanFromD1,
   hasPlanForBrandFormatDateD1,
+  loadExistingPlanSlotKeysFromD1,
   loadPlansFromD1,
   savePlanToD1,
   updatePlanInD1
@@ -69,6 +70,7 @@ export interface PlanGenerationOptions {
   brands?: string[]; // Defaults to ["Zawaago", "InnoTech"]
   includeStories?: boolean; // Defaults to false
   dryRun?: boolean; // Defaults to false
+  dayIndex?: number;
   ai?: any;
 }
 
@@ -80,9 +82,7 @@ export async function syncPlansWithD1(db?: D1DatabaseLike): Promise<void> {
   try {
     const plans = await loadPlansFromD1(db);
     for (const p of plans) {
-      if (!PLANS_STORE.has(p.id)) {
-        PLANS_STORE.set(p.id, p);
-      }
+      PLANS_STORE.set(p.id, p);
     }
   } catch (err) {
     console.warn("syncPlansWithD1 warning:", err);
@@ -90,6 +90,20 @@ export async function syncPlansWithD1(db?: D1DatabaseLike): Promise<void> {
 }
 
 export function getPlanById(id: string): UnifiedContentPlan | undefined {
+  return PLANS_STORE.get(id);
+}
+
+export async function getAuthoritativePlan(
+  id: string,
+  db?: D1DatabaseLike
+): Promise<UnifiedContentPlan | undefined> {
+  if (db) {
+    const fresh = await getPlanFromD1(id, db);
+    if (fresh) {
+      PLANS_STORE.set(fresh.id, fresh);
+      return fresh;
+    }
+  }
   return PLANS_STORE.get(id);
 }
 
@@ -130,6 +144,7 @@ export async function generateDailyPlan(
     brands = ["Zawaago", "InnoTech"],
     includeStories = false,
     dryRun = false,
+    dayIndex,
     ai
   } = options;
   const plans: UnifiedContentPlan[] = [];
@@ -180,7 +195,8 @@ export async function generateDailyPlan(
         language: profile.voice.primaryLanguage,
         scheduledFor: postScheduledFor,
         creativeDirection: postCreative,
-        status: "PLANNED"
+        status: "PLANNED",
+        ...(dayIndex ? { dayIndex } : {})
       };
 
       // Quality Gate Check on Post Plan
@@ -249,7 +265,8 @@ export async function generateDailyPlan(
         targetAudience: profile.targetAudiences[0]?.label || "Developers and Leaders",
         language: profile.voice.primaryLanguage,
         scheduledFor: reelScheduledFor,
-        status: "PLANNED"
+        status: "PLANNED",
+        ...(dayIndex ? { dayIndex } : {})
       };
 
       // Quality Gate Check on Reel Plan
@@ -606,12 +623,30 @@ export async function ensureRollingPlans(
   const limit = Math.min(14, Math.max(1, daysAhead));
   let plansCreated = 0;
 
+  const existingKeys = await loadExistingPlanSlotKeysFromD1(todayIst, env.DB);
+  const hasSlot = (brand: string, format: string, dateStr: string) => {
+    const key = `${brand.toLowerCase()}|${format}|${dateStr}`;
+    if (existingKeys.has(key)) return true;
+    for (const p of PLANS_STORE.values()) {
+      if (
+        p.brand.toLowerCase() === brand.toLowerCase() &&
+        p.format === format &&
+        p.scheduledFor?.startsWith(dateStr) &&
+        p.status !== "CANCELLED" &&
+        p.status !== "FAILED"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   for (let i = 0; i < limit; i++) {
     const targetDate = addDaysToDateString(todayIst, i);
-    const needZawPost = !(await hasPlanForBrandFormatDateD1("Zawaago", "POST", targetDate, env.DB));
-    const needInnoPost = !(await hasPlanForBrandFormatDateD1("InnoTech", "POST", targetDate, env.DB));
-    const needZawReel = !(await hasPlanForBrandFormatDateD1("Zawaago", "REEL", targetDate, env.DB));
-    const needInnoReel = !(await hasPlanForBrandFormatDateD1("InnoTech", "REEL", targetDate, env.DB));
+    const needZawPost = !hasSlot("Zawaago", "POST", targetDate);
+    const needInnoPost = !hasSlot("InnoTech", "POST", targetDate);
+    const needZawReel = !hasSlot("Zawaago", "REEL", targetDate);
+    const needInnoReel = !hasSlot("InnoTech", "REEL", targetDate);
 
     if (!needZawPost && !needInnoPost && !needZawReel && !needInnoReel) {
       continue;
@@ -623,6 +658,7 @@ export async function ensureRollingPlans(
         brands: ["Zawaago", "InnoTech"],
         includeStories: false,
         dryRun: false,
+        dayIndex: i + 1,
         ai: env.AI
       },
       env.DB,
