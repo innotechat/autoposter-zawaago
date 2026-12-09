@@ -11,7 +11,13 @@ import {
 import { updatePlan } from "./content-engine/autonomous-planner";
 import { markJobByPlanId } from "./content-engine/job-orchestrator";
 import { markContentMemoryPublished } from "./content-engine/content-memory";
-import { isPublicOrigin, resolvePublicOrigin } from "./content-engine/settings";
+import { getIstDateString, isPublicOrigin, resolvePublicOrigin } from "./content-engine/settings";
+import {
+  acquireDailyInflightLock,
+  isDailySlotAlreadyPublished,
+  markDailySlotPublished,
+  releaseDailyInflightLock
+} from "./content-engine/daily-lock";
 
 const SCHEDULE_PREFIX = "schedules/";
 type BrandName = "Zawaago" | "InnoTech";
@@ -630,6 +636,9 @@ async function processSingleScheduledObject(
   if (!claimed) return "skipped";
 
   const planId = record.contentPlanId || (record.id.startsWith("plan-") ? record.id : undefined);
+  const slotFormat = record.mediaType === "video" ? "REEL" : "POST";
+  const schedMs = new Date(record.scheduledAt || "").getTime();
+  const slotDateStr = Number.isFinite(schedMs) ? getIstDateString(new Date(schedMs)) : getIstDateString(now);
   const publicOrigin = await resolvePublicOrigin(env, requestOrigin);
   const fallbackPageId = (record.pageName === "InnoTech" ? env.PAGE_ID_INNOTECH : env.PAGE_ID_ZAWAAGO)?.trim() || "";
   const processingRecord: ScheduleRecord = {
@@ -645,47 +654,90 @@ async function processSingleScheduledObject(
     processingRecord.pageId = processingRecord.pageId || cfg.pageId;
 
     // Idempotency & concurrency guard for linked Content Engine plan
-    if (planId && env.DB) {
-      const existingPlan = await getPlanFromD1(planId, env.DB);
-      if (existingPlan?.facebookPostId || existingPlan?.status === "PUBLISHED") {
+    if (planId) {
+      const dailyPub = await isDailySlotAlreadyPublished(env, processingRecord.pageName, slotFormat, slotDateStr);
+      if (dailyPub.published) {
+        const pubAt = dailyPub.publishedAt || now.toISOString();
         await save(env, {
           ...processingRecord,
           status: "published",
           processingStartedAt: undefined,
-          publishedAt: existingPlan.publishedAt || now.toISOString(),
-          facebookPostId: existingPlan.facebookPostId,
+          publishedAt: pubAt,
+          facebookPostId: dailyPub.facebookPostId,
           error: undefined
         });
-        return "skipped";
-      }
-      if (existingPlan?.status === "CANCELLED") {
-        await save(env, {
-          ...processingRecord,
-          status: "cancelled",
+        updatePlan(planId, {
+          status: "PUBLISHED",
+          ...(dailyPub.facebookPostId ? { facebookPostId: dailyPub.facebookPostId } : {}),
+          publishedAt: pubAt,
           processingStartedAt: undefined
         });
+        if (env.DB) {
+          await updatePlanInD1(
+            planId,
+            {
+              status: "PUBLISHED",
+              ...(dailyPub.facebookPostId ? { facebookPostId: dailyPub.facebookPostId } : {}),
+              publishedAt: pubAt,
+              processingStartedAt: undefined
+            },
+            env.DB
+          );
+        }
         return "skipped";
       }
-      const planClaimed = await claimPlanForStageD1(
-        planId,
-        ["SCHEDULED", "READY", "GENERATING", "RETRYING", "PLANNED", "APPROVED"],
-        "PUBLISHING",
-        env.DB
-      );
-      if (!planClaimed) {
-        const latestPlan = await getPlanFromD1(planId, env.DB);
-        if (latestPlan?.facebookPostId || latestPlan?.status === "PUBLISHED") {
+
+      if (env.DB) {
+        const existingPlan = await getPlanFromD1(planId, env.DB);
+        if (existingPlan?.facebookPostId || existingPlan?.status === "PUBLISHED") {
           await save(env, {
             ...processingRecord,
             status: "published",
             processingStartedAt: undefined,
-            publishedAt: latestPlan.publishedAt || now.toISOString(),
-            facebookPostId: latestPlan.facebookPostId,
+            publishedAt: existingPlan.publishedAt || now.toISOString(),
+            facebookPostId: existingPlan.facebookPostId,
             error: undefined
           });
           return "skipped";
         }
-        // Another execution is actively publishing right now; release our R2 claim quietly
+        if (existingPlan?.status === "CANCELLED") {
+          await save(env, {
+            ...processingRecord,
+            status: "cancelled",
+            processingStartedAt: undefined
+          });
+          return "skipped";
+        }
+        const planClaimed = await claimPlanForStageD1(
+          planId,
+          ["SCHEDULED", "READY", "GENERATING", "RETRYING", "PLANNED", "APPROVED"],
+          "PUBLISHING",
+          env.DB
+        );
+        if (!planClaimed) {
+          const latestPlan = await getPlanFromD1(planId, env.DB);
+          if (latestPlan?.facebookPostId || latestPlan?.status === "PUBLISHED") {
+            await save(env, {
+              ...processingRecord,
+              status: "published",
+              processingStartedAt: undefined,
+              publishedAt: latestPlan.publishedAt || now.toISOString(),
+              facebookPostId: latestPlan.facebookPostId,
+              error: undefined
+            });
+            return "skipped";
+          }
+          // Another execution is actively publishing right now; release our R2 claim quietly
+          await save(env, {
+            ...record,
+            processingStartedAt: undefined
+          });
+          return "skipped";
+        }
+      }
+
+      const inflightOk = await acquireDailyInflightLock(env, processingRecord.pageName, slotFormat, slotDateStr, planId);
+      if (!inflightOk) {
         await save(env, {
           ...record,
           processingStartedAt: undefined
@@ -709,6 +761,13 @@ async function processSingleScheduledObject(
         processingRecord.title || ""
       );
       const publishedAt = new Date().toISOString();
+      if (planId) {
+        await markDailySlotPublished(env, processingRecord.pageName, slotFormat, slotDateStr, {
+          planId,
+          facebookPostId: result.videoId,
+          publishedAt
+        });
+      }
       const publishedRecord: ScheduleRecord = {
         ...processingRecord,
         videoUrl: verifiedVideoUrl,
@@ -772,6 +831,13 @@ async function processSingleScheduledObject(
 
     const pubRes = await publish(processingRecord, env, verifiedImageUrl);
     const publishedAt = new Date().toISOString();
+    if (planId) {
+      await markDailySlotPublished(env, processingRecord.pageName, slotFormat, slotDateStr, {
+        planId,
+        facebookPostId: pubRes.facebookPostId,
+        publishedAt
+      });
+    }
     const publishedRecord: ScheduleRecord = {
       ...processingRecord,
       ...(verifiedImageUrl ? { imageUrl: verifiedImageUrl } : {}),
@@ -831,6 +897,9 @@ async function processSingleScheduledObject(
     }
     return "published";
   } catch (error) {
+    if (planId) {
+      await releaseDailyInflightLock(env, processingRecord.pageName, slotFormat, slotDateStr, planId);
+    }
     const message = sanitizeHistoryError(error instanceof Error ? error.message : String(error));
     const nextRetryCount = Number(processingRecord.retryCount || 0) + 1;
     const canRetry = !isPermanentScheduleError(message) && nextRetryCount < 3;

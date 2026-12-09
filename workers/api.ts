@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { writeHistory, sanitizeHistoryError } from "./history";
+import { ensureContentEngineTables, getLastD1Error } from "./content-engine/db";
 
 type Env = {
   AI: Ai;
@@ -207,16 +208,25 @@ async function persistHistory(env: Env, record: Parameters<typeof writeHistory>[
 
 apiRoutes.get("/autoposter/health", async (c) => {
   let dbReachable = false;
+  let dbSchemaOk = false;
   let dbError = "";
   let d1PlansCount: number | null = null;
   if (c.env.DB) {
     try {
       await c.env.DB.prepare("SELECT 1").first();
       dbReachable = true;
-      const row = await c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM content_plans").first<{ cnt?: number }>().catch(() => null);
-      if (row && typeof row.cnt === "number") d1PlansCount = row.cnt;
+      const schemaReady = await ensureContentEngineTables(c.env.DB);
+      const row = await c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM content_plans").first<{ cnt?: number }>();
+      if (row && typeof row.cnt === "number") {
+        d1PlansCount = row.cnt;
+        dbSchemaOk = schemaReady;
+      }
     } catch (err) {
       dbError = err instanceof Error ? err.message : String(err);
+    }
+    const lastErr = getLastD1Error();
+    if (!dbError && lastErr) {
+      dbError = lastErr;
     }
   }
   return c.json({
@@ -233,6 +243,7 @@ apiRoutes.get("/autoposter/health", async (c) => {
     imageStorageConfigured: !!c.env.ASSETS,
     dbConfigured: !!c.env.DB,
     dbReachable,
+    dbSchemaOk,
     ...(d1PlansCount !== null ? { d1PlansCount } : {}),
     ...(dbError ? { dbError } : {}),
     timestamp: new Date().toISOString(),

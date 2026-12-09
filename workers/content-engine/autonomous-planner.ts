@@ -21,6 +21,8 @@ import {
 } from "./content-memory";
 import { createContentJob } from "./job-orchestrator";
 import {
+  ensureContentEngineTables,
+  getLastD1Error,
   getPlanFromD1,
   hasPlanForBrandFormatDateD1,
   loadExistingPlanSlotKeysFromD1,
@@ -28,6 +30,7 @@ import {
   savePlanToD1,
   updatePlanInD1
 } from "./db";
+import { isDailySlotAlreadyPublished } from "./daily-lock";
 import {
   addDaysToDateString,
   getIstDateString,
@@ -151,6 +154,13 @@ export async function generateDailyPlan(
   const visualFamilies: VisualFamily[] = [];
   const pillarCounts: Record<string, number> = {};
 
+  if (!dryRun && db) {
+    const schemaOk = await ensureContentEngineTables(db);
+    if (!schemaOk) {
+      throw new Error(`D1 schema initialization failed: ${getLastD1Error() || "unknown error"}`);
+    }
+  }
+
   for (const brandName of brands) {
     const profile = getBrandProfile(brandName);
     const history = await queryRecentHistory(brandName, 30, db, assets);
@@ -164,7 +174,11 @@ export async function generateDailyPlan(
     const postScheduledFor = `${date}T${postTime}:00+05:30`;
     const reelScheduledFor = `${date}T${reelTime}:00+05:30`;
 
-    const postAlreadyExists = !dryRun && (await hasPlanForBrandFormatDateD1(profile.name, "POST", date, db));
+    let postAlreadyExists = !dryRun && (await hasPlanForBrandFormatDateD1(profile.name, "POST", date, db));
+    if (!dryRun && !postAlreadyExists) {
+      const pubCheck = await isDailySlotAlreadyPublished({ ASSETS: assets, DB: db }, profile.name, "POST", date);
+      if (pubCheck.published) postAlreadyExists = true;
+    }
     const reelAlreadyExists = !dryRun && (await hasPlanForBrandFormatDateD1(profile.name, "REEL", date, db));
 
     let postPlan: PostPlan | null = null;
@@ -397,6 +411,13 @@ export async function generateTenDayPlan(
   const allGeneratedPlans: UnifiedContentPlan[] = [];
   const allVisualFamilies: VisualFamily[] = [];
 
+  if (db) {
+    const schemaOk = await ensureContentEngineTables(db);
+    if (!schemaOk) {
+      throw new Error(`D1 schema initialization failed: ${getLastD1Error() || "unknown error"}`);
+    }
+  }
+
   // Running memory to avoid repeats across the 10 days
   const runningMemoryByBrand = new Map<string, any[]>();
   for (const brand of brands) {
@@ -420,7 +441,11 @@ export async function generateTenDayPlan(
       const postScheduledFor = `${dateStr}T${postTime}:00+05:30`;
       const reelScheduledFor = `${dateStr}T${reelTime}:00+05:30`;
 
-      const postAlreadyExists = await hasPlanForBrandFormatDateD1(profile.name, "POST", dateStr, db);
+      let postAlreadyExists = await hasPlanForBrandFormatDateD1(profile.name, "POST", dateStr, db);
+      if (!postAlreadyExists) {
+        const pubCheck = await isDailySlotAlreadyPublished({ ASSETS: assets, DB: db }, profile.name, "POST", dateStr);
+        if (pubCheck.published) postAlreadyExists = true;
+      }
       const reelAlreadyExists = await hasPlanForBrandFormatDateD1(profile.name, "REEL", dateStr, db);
 
       let postPlan: PostPlan | null = null;
@@ -619,6 +644,13 @@ export async function ensureRollingPlans(
   env: { DB?: D1DatabaseLike; ASSETS?: R2BucketLike; AI?: any },
   daysAhead = 10
 ): Promise<{ datesChecked: number; plansCreated: number }> {
+  if (env.DB) {
+    const schemaOk = await ensureContentEngineTables(env.DB);
+    if (!schemaOk) {
+      throw new Error(`D1 schema initialization failed: ${getLastD1Error() || "unknown error"}`);
+    }
+  }
+
   const todayIst = getIstDateString();
   const limit = Math.min(14, Math.max(1, daysAhead));
   let plansCreated = 0;
@@ -643,10 +675,19 @@ export async function ensureRollingPlans(
 
   for (let i = 0; i < limit; i++) {
     const targetDate = addDaysToDateString(todayIst, i);
-    const needZawPost = !hasSlot("Zawaago", "POST", targetDate);
-    const needInnoPost = !hasSlot("InnoTech", "POST", targetDate);
+    let needZawPost = !hasSlot("Zawaago", "POST", targetDate);
+    let needInnoPost = !hasSlot("InnoTech", "POST", targetDate);
     const needZawReel = !hasSlot("Zawaago", "REEL", targetDate);
     const needInnoReel = !hasSlot("InnoTech", "REEL", targetDate);
+
+    if (needZawPost) {
+      const pub = await isDailySlotAlreadyPublished(env, "Zawaago", "POST", targetDate);
+      if (pub.published) needZawPost = false;
+    }
+    if (needInnoPost) {
+      const pub = await isDailySlotAlreadyPublished(env, "InnoTech", "POST", targetDate);
+      if (pub.published) needInnoPost = false;
+    }
 
     if (!needZawPost && !needInnoPost && !needZawReel && !needInnoReel) {
       continue;

@@ -5,6 +5,8 @@ import { getOrCreateJobForPlan, transitionJobState } from "./job-orchestrator";
 import { ensureRollingPlans, getAuthoritativePlan, syncPlansWithD1, updatePlan } from "./autonomous-planner";
 import {
   claimPlanForStageD1,
+  ensureContentEngineTables,
+  getLastD1Error,
   getPlanFromD1,
   loadPendingPostPlansFromD1,
   loadPlansFromD1,
@@ -12,6 +14,12 @@ import {
   saveQualityCheckToD1,
   updatePlanInD1
 } from "./db";
+import {
+  acquireDailyInflightLock,
+  isDailySlotAlreadyPublished,
+  markDailySlotPublished,
+  releaseDailyInflightLock
+} from "./daily-lock";
 import { markContentMemoryPublished } from "./content-memory";
 import {
   getIstDateString,
@@ -203,6 +211,41 @@ async function executePostPlan(
   env: any,
   options: ExecutionOptions
 ): Promise<ExecutionResult> {
+  const dateStr = (plan.scheduledFor || getIstDateString()).slice(0, 10);
+  const dailyPub = await isDailySlotAlreadyPublished(env, plan.brand, "POST", dateStr);
+  if (dailyPub.published) {
+    const pubAt = dailyPub.publishedAt || plan.publishedAt || new Date().toISOString();
+    const existingPostId = dailyPub.facebookPostId || plan.facebookPostId;
+    const syncPatch: Partial<UnifiedContentPlan> = {
+      status: "PUBLISHED",
+      ...(existingPostId ? { facebookPostId: existingPostId } : {}),
+      publishedAt: pubAt,
+      processingStartedAt: undefined,
+      errorMessage: undefined
+    };
+    updatePlan(plan.id, syncPatch);
+    if (env.DB) await updatePlanInD1(plan.id, syncPatch, env.DB);
+    await transitionJobState(
+      job.id,
+      "PUBLISHED",
+      "ALREADY_PUBLISHED",
+      `Daily ${plan.brand} POST for ${dateStr} already published (${existingPostId || dailyPub.source}). Skipping duplicate.`,
+      { facebookPostId: existingPostId, publishedAt: pubAt },
+      env.DB
+    );
+    return {
+      ok: true,
+      planId: plan.id,
+      brand: plan.brand,
+      format: "POST",
+      stage: "IDEMPOTENCY_CHECK",
+      status: "PUBLISHED",
+      facebookPostId: existingPostId,
+      publishedAt: pubAt,
+      message: `Daily ${plan.brand} POST for ${dateStr} already published. Skipping duplicate.`
+    };
+  }
+
   const origin = await resolvePublicOrigin(env, options.requestOrigin);
   if (!origin) {
     throw new Error(
@@ -618,6 +661,46 @@ async function publishPostToFacebook(
     }
   }
 
+  const dateStr = (plan.scheduledFor || getIstDateString()).slice(0, 10);
+  const dailyPub = await isDailySlotAlreadyPublished(env, plan.brand, "POST", dateStr);
+  if (dailyPub.published) {
+    const pubAt = dailyPub.publishedAt || plan.publishedAt || new Date().toISOString();
+    const existingPostId = dailyPub.facebookPostId || plan.facebookPostId;
+    const syncPatch: Partial<UnifiedContentPlan> = {
+      status: "PUBLISHED",
+      ...(existingPostId ? { facebookPostId: existingPostId } : {}),
+      publishedAt: pubAt,
+      processingStartedAt: undefined,
+      errorMessage: undefined
+    };
+    updatePlan(plan.id, syncPatch);
+    if (env.DB) await updatePlanInD1(plan.id, syncPatch, env.DB);
+    return {
+      ok: true,
+      planId: plan.id,
+      brand: plan.brand,
+      format: "POST",
+      stage: "ALREADY_PUBLISHED",
+      status: "PUBLISHED",
+      facebookPostId: existingPostId,
+      publishedAt: pubAt,
+      message: `Skipping publish: Daily ${plan.brand} POST for ${dateStr} already published (${existingPostId || dailyPub.source}).`
+    };
+  }
+
+  const inflightAcquired = await acquireDailyInflightLock(env, plan.brand, "POST", dateStr, plan.id);
+  if (!inflightAcquired) {
+    return {
+      ok: true,
+      planId: plan.id,
+      brand: plan.brand,
+      format: "POST",
+      stage: "IDEMPOTENCY_CHECK",
+      status: plan.status,
+      message: `Skipping publish: Another worker is actively publishing ${plan.brand} POST for ${dateStr}.`
+    };
+  }
+
   await transitionJobState(
     job.id,
     "PUBLISHING",
@@ -628,6 +711,7 @@ async function publishPostToFacebook(
   );
 
   if (isInvalidOrPlaceholderMediaUrl(imageUrl)) {
+    await releaseDailyInflightLock(env, plan.brand, "POST", dateStr, plan.id);
     throw new Error("Post has no valid hosted R2 image URL to publish.");
   }
 
@@ -646,6 +730,7 @@ async function publishPostToFacebook(
       throw new Error("Facebook API succeeded without returning a post ID.");
     }
   } catch (fbErr: any) {
+    await releaseDailyInflightLock(env, plan.brand, "POST", dateStr, plan.id);
     const errorMsg = sanitizeHistoryError(fbErr instanceof Error ? fbErr.message : String(fbErr));
     try {
       await writeHistory(env, {
@@ -664,6 +749,13 @@ async function publishPostToFacebook(
     }
     throw fbErr;
   }
+
+  // Immediately lock the daily slot in R2 before any downstream D1/history calls
+  await markDailySlotPublished(env, plan.brand, "POST", dateStr, {
+    planId: plan.id,
+    facebookPostId: fbPostId,
+    publishedAt: now
+  });
 
   plan.facebookPostId = fbPostId;
   plan.publishedAt = now;
@@ -924,12 +1016,31 @@ export async function executeDailyQueue(
     plans = plans.filter((p: any) => p.format === "POST");
   }
 
+  // Deduplicate by (brand, format, date) so duplicate DB rows never fire multiple times on one day
+  const dedupedMap = new Map<string, any>();
+  const rankPlan = (p: any) => {
+    if (p.status === "PUBLISHED" || p.facebookPostId) return 4;
+    if (p.status === "SCHEDULED") return 3;
+    if (p.status === "READY") return 2;
+    if (p.status === "CANCELLED") return 0;
+    return 1;
+  };
+  for (const p of plans) {
+    if (p.status === "CANCELLED") continue;
+    const slotKey = `${String(p.brand).toLowerCase()}|${p.format}|${String(p.scheduledFor || targetDate).slice(0, 10)}`;
+    const existing = dedupedMap.get(slotKey);
+    if (!existing || rankPlan(p) > rankPlan(existing)) {
+      dedupedMap.set(slotKey, p);
+    }
+  }
+  const dedupedPlans = Array.from(dedupedMap.values());
+
   const results: ExecutionResult[] = [];
   let successful = 0;
   let failed = 0;
   let skipped = 0;
 
-  for (const plan of plans) {
+  for (const plan of dedupedPlans) {
     const res = await executePlanItem(plan.id, env, options);
     results.push(res);
     if (res.ok) {
@@ -945,7 +1056,7 @@ export async function executeDailyQueue(
 
   return {
     date: targetDate,
-    totalItems: plans.length,
+    totalItems: dedupedPlans.length,
     successful,
     failed,
     skipped,
@@ -956,10 +1067,11 @@ export async function executeDailyQueue(
 /**
  * Cloudflare Cron Entrypoint for Content Intelligence (POSTs only; Reels untouched):
  * 1. Checks persistent automationEnabled flag
- * 2. Recovers stale GENERATING/PUBLISHING locks (> 10m)
- * 3. Ensures rolling IST strategy plans exist ahead of time (no early image gen)
- * 4. Claims & pre-generates fresh daily POSTs up to `preGenerateMinutes` (30m) before scheduled IST time
- * 5. Schedules into R2 `schedules/` (or publishes immediately if already at/within due window)
+ * 2. Verifies D1 schema fail-closed (never generates phantom plans if D1 fails)
+ * 3. Recovers stale GENERATING/PUBLISHING locks (> 10m)
+ * 4. Ensures rolling IST strategy plans exist ahead of time (no early image gen)
+ * 5. Deduplicates & claims daily POSTs up to `preGenerateMinutes` (30m) before scheduled IST time
+ * 6. Schedules into R2 `schedules/` (or publishes immediately if already at/within due window)
  */
 export async function processContentEngineCron(
   env: any,
@@ -974,11 +1086,6 @@ export async function processContentEngineCron(
   scheduledPosts: number;
   failedPosts: number;
 }> {
-  if (env.DB) {
-    const { ensureContentEngineTables } = await import("./db");
-    await ensureContentEngineTables(env.DB);
-  }
-
   const settings = await loadEngineSettings(env);
   if (!settings.automationEnabled) {
     return {
@@ -994,12 +1101,35 @@ export async function processContentEngineCron(
   }
 
   const nowIso = now.toISOString();
+
+  if (env.DB) {
+    const schemaOk = await ensureContentEngineTables(env.DB);
+    if (!schemaOk) {
+      const errMsg = `D1 unavailable or schema failed: ${getLastD1Error() || "unknown error"}`;
+      await saveEngineSettings(env, {
+        lastCronRunAt: nowIso,
+        lastCronSummary: `IST ${getIstDateString(now)}: aborted (D1 schema/quota error)`,
+        lastCronError: errMsg
+      });
+      return {
+        skipped: true,
+        reason: errMsg,
+        recoveredLocks: 0,
+        plansCreated: 0,
+        processedPosts: 0,
+        publishedPosts: 0,
+        scheduledPosts: 0,
+        failedPosts: 0
+      };
+    }
+  }
+
   const recoveredLocks = await recoverStaleGeneratingPlansD1(env.DB, 10);
   if (recoveredLocks > 0 && env.DB) {
     await syncPlansWithD1(env.DB);
   }
-  const rolling = await ensureRollingPlans(env, settings.autoPlanRollingDays);
 
+  let rolling = { datesChecked: 0, plansCreated: 0 };
   let processedPosts = 0;
   let publishedPosts = 0;
   let scheduledPosts = 0;
@@ -1007,6 +1137,8 @@ export async function processContentEngineCron(
   let cronError = "";
 
   try {
+    rolling = await ensureRollingPlans(env, settings.autoPlanRollingDays);
+
     const allPlans = env.DB ? await loadPendingPostPlansFromD1(env.DB, 20) : [];
     const preGenMs = (settings.preGenerateMinutes || 30) * 60_000;
     const maxGracePastMs = 12 * 60 * 60_000; // Do not auto-fire posts older than 12 hours past schedule
@@ -1014,7 +1146,7 @@ export async function processContentEngineCron(
     let publicOrigin: string | undefined;
 
     // Strictly POST items; REEL items remain untouched per user instruction
-    const eligiblePosts = allPlans
+    const rawEligible = allPlans
       .filter((p: UnifiedContentPlan) => p.format === "POST")
       .filter((p: UnifiedContentPlan) => !(p as PostPlan).facebookPostId && p.status !== "PUBLISHED" && p.status !== "CANCELLED")
       .filter((p: UnifiedContentPlan) => p.status === "PLANNED" || p.status === "APPROVED" || p.status === "RETRYING" || p.status === "READY")
@@ -1024,14 +1156,40 @@ export async function processContentEngineCron(
         if (!Number.isFinite(schedMs)) return false;
         // Pre-generate within [scheduledFor - 30m .. scheduledFor + 12h]
         return schedMs - nowMs <= preGenMs && nowMs - schedMs <= maxGracePastMs;
-      })
-      .slice(0, 2); // Process up to 2 posts per cron cycle to stay comfortably within Worker CPU/subrequest budgets
+      });
+
+    // Deduplicate by (brand, format, date) before claiming so at most 1 item per brand per day runs
+    const seenSlotKeys = new Set<string>();
+    const eligiblePosts: UnifiedContentPlan[] = [];
+    for (const p of rawEligible) {
+      const slotDate = (p.scheduledFor || getIstDateString(now)).slice(0, 10);
+      const slotKey = `${p.brand.toLowerCase()}|${p.format}|${slotDate}`;
+      if (seenSlotKeys.has(slotKey)) continue;
+      seenSlotKeys.add(slotKey);
+      eligiblePosts.push(p);
+      if (eligiblePosts.length >= 2) break;
+    }
 
     if (eligiblePosts.length > 0) {
       publicOrigin = await resolvePublicOrigin(env);
     }
 
     for (const plan of eligiblePosts) {
+      const slotDate = (plan.scheduledFor || getIstDateString(now)).slice(0, 10);
+      const dailyPub = await isDailySlotAlreadyPublished(env, plan.brand, "POST", slotDate);
+      if (dailyPub.published) {
+        const syncPatch: Partial<UnifiedContentPlan> = {
+          status: "PUBLISHED",
+          ...(dailyPub.facebookPostId ? { facebookPostId: dailyPub.facebookPostId } : {}),
+          publishedAt: dailyPub.publishedAt || nowIso,
+          processingStartedAt: undefined,
+          errorMessage: undefined
+        };
+        updatePlan(plan.id, syncPatch);
+        if (env.DB) await updatePlanInD1(plan.id, syncPatch, env.DB);
+        continue;
+      }
+
       const claimed = await claimPlanForStageD1(
         plan.id,
         ["PLANNED", "APPROVED", "RETRYING", "READY"],

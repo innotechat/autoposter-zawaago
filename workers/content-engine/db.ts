@@ -2,6 +2,21 @@ import type { D1DatabaseLike } from "./content-memory";
 import { getBrandProfile } from "./brand-brain";
 
 let tablesInitialized = false;
+let lastD1Error = "";
+
+export function getLastD1Error(): string {
+  return lastD1Error;
+}
+
+function clearD1Error() {
+  lastD1Error = "";
+}
+
+function recordD1Error(context: string, err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  lastD1Error = `${context}: ${msg}`;
+  return msg;
+}
 
 export async function ensureContentEngineTables(db?: D1DatabaseLike): Promise<boolean> {
   if (!db || tablesInitialized) return true;
@@ -15,6 +30,7 @@ export async function ensureContentEngineTables(db?: D1DatabaseLike): Promise<bo
       .catch(() => false);
     if (probeOk) {
       tablesInitialized = true;
+      clearD1Error();
       return true;
     }
 
@@ -215,8 +231,10 @@ export async function ensureContentEngineTables(db?: D1DatabaseLike): Promise<bo
     }
 
     tablesInitialized = true;
+    clearD1Error();
     return true;
   } catch (err) {
+    recordD1Error("ensureContentEngineTables", err);
     console.error("ensureContentEngineTables error:", err);
     return false;
   }
@@ -319,7 +337,9 @@ export async function savePlanToD1(plan: any, db?: D1DatabaseLike): Promise<void
         )
         .run();
     }
+    clearD1Error();
   } catch (err) {
+    recordD1Error("savePlanToD1", err);
     console.warn("savePlanToD1 warning:", err);
   }
 }
@@ -366,8 +386,10 @@ export async function loadPlansFromD1(db?: D1DatabaseLike, brand?: string, statu
         } catch (_) {}
       }
     }
+    clearD1Error();
     return plans;
   } catch (err) {
+    recordD1Error("loadPlansFromD1", err);
     console.warn("loadPlansFromD1 warning:", err);
     return [];
   }
@@ -407,10 +429,12 @@ export async function loadPendingPostPlansFromD1(db?: D1DatabaseLike, limit = 20
         } catch (_) {}
       }
     }
+    clearD1Error();
     return plans;
   } catch (err) {
-    console.warn("loadPendingPostPlansFromD1 warning:", err);
-    return [];
+    const msg = recordD1Error("loadPendingPostPlansFromD1", err);
+    console.error("loadPendingPostPlansFromD1 error:", msg);
+    throw new Error(`D1 pending post query failed: ${msg}`);
   }
 }
 
@@ -478,10 +502,12 @@ export async function hasPlanForBrandFormatDateD1(
       )
       .bind(brand, format, `${dateStr}%`)
       .first<{ id: string }>();
+    clearD1Error();
     return Boolean(row?.id);
   } catch (err) {
-    console.warn("hasPlanForBrandFormatDateD1 warning:", err);
-    return false;
+    const msg = recordD1Error("hasPlanForBrandFormatDateD1", err);
+    console.error("hasPlanForBrandFormatDateD1 error:", msg);
+    throw new Error(`D1 slot existence check failed: ${msg}`);
   }
 }
 
@@ -506,8 +532,11 @@ export async function loadExistingPlanSlotKeysFromD1(
         keys.add(`${row.brand_lower}|${row.format}|${row.date_str}`);
       }
     }
+    clearD1Error();
   } catch (err) {
-    console.warn("loadExistingPlanSlotKeysFromD1 warning:", err);
+    const msg = recordD1Error("loadExistingPlanSlotKeysFromD1", err);
+    console.error("loadExistingPlanSlotKeysFromD1 error:", msg);
+    throw new Error(`D1 slot keys query failed: ${msg}`);
   }
   return keys;
 }
@@ -536,6 +565,7 @@ export async function claimPlanForStageD1(
     const changes = Number(res?.meta?.changes ?? 0);
     return changes > 0;
   } catch (err) {
+    recordD1Error("claimPlanForStageD1", err);
     console.warn("claimPlanForStageD1 warning:", err);
     return false;
   }
@@ -560,6 +590,7 @@ export async function recoverStaleGeneratingPlansD1(db?: D1DatabaseLike, staleMi
       .run();
     return Number(res?.meta?.changes ?? 0);
   } catch (err) {
+    recordD1Error("recoverStaleGeneratingPlansD1", err);
     console.warn("recoverStaleGeneratingPlansD1 warning:", err);
     return 0;
   }

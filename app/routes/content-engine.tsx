@@ -173,6 +173,9 @@ export default function ContentEngineDashboard() {
         setAutomationEnabled(Boolean(data.automationEnabled));
         if (data.settings) setEngineSettings(data.settings);
         if (data.todayIst) setTodayIst(data.todayIst);
+        if (data.d1Error) {
+          setStatusNotice((prev) => prev || { type: "error", message: `D1 Database Error: ${data.d1Error}` });
+        }
       }
     } catch (e) {
       console.error(e);

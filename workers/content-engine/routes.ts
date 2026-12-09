@@ -15,7 +15,7 @@ import { getMemoryStats, searchMemory } from "./content-memory";
 import { deriveStrategyRecommendations } from "./performance-intelligence";
 import { listJobs } from "./job-orchestrator";
 import { buildCaptionPrompt, buildImagePrompt } from "./prompt-engine";
-import { ensureContentEngineTables, loadJobsFromD1, updatePlanInD1 } from "./db";
+import { ensureContentEngineTables, getLastD1Error, loadJobsFromD1, updatePlanInD1 } from "./db";
 import { executeDailyQueue, executePlanItem, processContentEngineCron } from "./daily-executor";
 import {
   capturePublicOrigin,
@@ -61,6 +61,8 @@ contentEngineRoutes.get("/content-engine/status", async (c) => {
   const jobs = c.env.DB ? await loadJobsFromD1(c.env.DB) : listJobs();
   const plans = listPlans();
 
+  const lastD1Error = getLastD1Error();
+
   return c.json({
     ok: true,
     automationEnabled: settings.automationEnabled,
@@ -71,6 +73,7 @@ contentEngineRoutes.get("/content-engine/status", async (c) => {
     plansCount: plans.length,
     pendingJobsCount: jobs.filter((j) => j.state !== "PUBLISHED" && j.state !== "CANCELLED").length,
     memoryStats,
+    ...(lastD1Error ? { d1Error: lastD1Error } : {}),
     schedulePolicy: {
       zawaago: { post: "12:30 IST", reel: "18:30 IST" },
       innotech: { post: "13:00 IST", reel: "19:00 IST" }
@@ -133,37 +136,45 @@ contentEngineRoutes.post("/content-engine/simulate", async (c) => {
  * Persists plans to D1 architecture and queues state machine jobs.
  */
 contentEngineRoutes.post("/content-engine/plan-10-days", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { startDate?: string; brands?: string[] };
-  const result = await generateTenDayPlan({
-    startDate: body.startDate || getIstDateString(),
-    brands: body.brands || ["Zawaago", "InnoTech"],
-    db: c.env.DB,
-    assets: c.env.ASSETS,
-    ai: c.env.AI
-  });
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { startDate?: string; brands?: string[] };
+    const result = await generateTenDayPlan({
+      startDate: body.startDate || getIstDateString(),
+      brands: body.brands || ["Zawaago", "InnoTech"],
+      db: c.env.DB,
+      assets: c.env.ASSETS,
+      ai: c.env.AI
+    });
 
-  return c.json({ ok: true, ...result });
+    return c.json({ ok: true, ...result });
+  } catch (err) {
+    return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+  }
 });
 
 /**
  * Generate production daily plan and jobs
  */
 contentEngineRoutes.post("/content-engine/plan/generate", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { date?: string; brands?: string[]; includeStories?: boolean };
-  const targetDate = body.date || getIstDateString();
-  const plan = await generateDailyPlan(
-    {
-      date: targetDate,
-      brands: body.brands || ["Zawaago", "InnoTech"],
-      includeStories: body.includeStories || false,
-      dryRun: false,
-      ai: c.env.AI
-    },
-    c.env.DB,
-    c.env.ASSETS
-  );
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { date?: string; brands?: string[]; includeStories?: boolean };
+    const targetDate = body.date || getIstDateString();
+    const plan = await generateDailyPlan(
+      {
+        date: targetDate,
+        brands: body.brands || ["Zawaago", "InnoTech"],
+        includeStories: body.includeStories || false,
+        dryRun: false,
+        ai: c.env.AI
+      },
+      c.env.DB,
+      c.env.ASSETS
+    );
 
-  return c.json({ ok: true, plan });
+    return c.json({ ok: true, plan });
+  } catch (err) {
+    return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+  }
 });
 
 /**
