@@ -8,6 +8,8 @@ export interface ContentEngineSettings {
   lastCronRunAt?: string;
   lastCronSummary?: string;
   lastCronError?: string;
+  lastRollingPlanDateIst?: string;
+  lastPruneDateIst?: string;
   updatedAt: string;
 }
 

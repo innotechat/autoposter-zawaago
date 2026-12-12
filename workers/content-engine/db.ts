@@ -4,6 +4,54 @@ import { getBrandProfile } from "./brand-brain";
 let tablesInitialized = false;
 let lastD1Error = "";
 
+export function normalizeBrandName(brand: string): string {
+  const lower = String(brand || "").trim().toLowerCase();
+  if (lower === "innotech" || lower === "inno tech") return "InnoTech";
+  if (lower === "zawaago") return "Zawaago";
+  return String(brand || "").trim();
+}
+
+function addDaysIsoDate(dateStr: string, days: number): string {
+  const [y, m, d] = dateStr.slice(0, 10).split("-").map((n) => Number(n));
+  const ms = Date.UTC(y, (m || 1) - 1, d || 1) + days * 24 * 60 * 60 * 1000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export const D1_PERFORMANCE_INDEXES: string[] = [
+  "CREATE INDEX IF NOT EXISTS idx_plans_brand_date ON content_plans(brand, scheduled_for)",
+  "CREATE INDEX IF NOT EXISTS idx_plans_status ON content_plans(status)",
+  "CREATE INDEX IF NOT EXISTS idx_plans_scheduled_for ON content_plans(scheduled_for)",
+  "CREATE INDEX IF NOT EXISTS idx_plans_brand_format_sched ON content_plans(brand, format, scheduled_for)",
+  "CREATE INDEX IF NOT EXISTS idx_plans_format_status_sched ON content_plans(format, status, scheduled_for)",
+  "CREATE INDEX IF NOT EXISTS idx_plans_status_proc ON content_plans(status, processing_started_at)",
+  "CREATE INDEX IF NOT EXISTS idx_jobs_state ON content_jobs(state)",
+  "CREATE INDEX IF NOT EXISTS idx_jobs_plan_updated ON content_jobs(plan_id, updated_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_jobs_updated ON content_jobs(updated_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_jobs_brand_updated ON content_jobs(brand, updated_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_memory_lookup ON content_memory(brand, topic, angle)",
+  "CREATE INDEX IF NOT EXISTS idx_memory_brand_created ON content_memory(brand, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_memory_created ON content_memory(created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_memory_plan_id ON content_memory(plan_id)",
+  "CREATE INDEX IF NOT EXISTS idx_cd_plan_id ON creative_directions(plan_id)",
+  "CREATE INDEX IF NOT EXISTS idx_qc_plan_id ON content_quality_checks(plan_id)",
+  "CREATE INDEX IF NOT EXISTS idx_qc_eval ON content_quality_checks(evaluated_at)"
+];
+
+export async function ensurePerformanceIndexes(db?: D1DatabaseLike): Promise<{ created: number; errors: string[] }> {
+  if (!db) return { created: 0, errors: [] };
+  let created = 0;
+  const errors: string[] = [];
+  for (const ddl of D1_PERFORMANCE_INDEXES) {
+    try {
+      await db.prepare(ddl).run();
+      created += 1;
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  return { created, errors };
+}
+
 export function getLastD1Error(): string {
   return lastD1Error;
 }
@@ -188,11 +236,8 @@ export async function ensureContentEngineTables(db?: D1DatabaseLike): Promise<bo
       )
       .run();
 
-    // Create Indexes
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_plans_brand_date ON content_plans(brand, scheduled_for)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_plans_status ON content_plans(status)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_memory_lookup ON content_memory(brand, topic, angle)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_jobs_state ON content_jobs(state)`).run();
+    // Create base + composite performance indexes (non-blocking per index)
+    await ensurePerformanceIndexes(db);
 
     // Seed default brands
     for (const name of ["Zawaago", "InnoTech"]) {
@@ -229,6 +274,12 @@ export async function ensureContentEngineTables(db?: D1DatabaseLike): Promise<bo
         // Ignored if column already exists
       }
     }
+
+    // Ensure index on processing_started_at after optional column exists
+    await db
+      .prepare("CREATE INDEX IF NOT EXISTS idx_plans_status_proc ON content_plans(status, processing_started_at)")
+      .run()
+      .catch(() => {});
 
     tablesInitialized = true;
     clearD1Error();
@@ -344,21 +395,30 @@ export async function savePlanToD1(plan: any, db?: D1DatabaseLike): Promise<void
   }
 }
 
-export async function loadPlansFromD1(db?: D1DatabaseLike, brand?: string, status?: string): Promise<any[]> {
+export async function loadPlansFromD1(
+  db?: D1DatabaseLike,
+  brand?: string,
+  status?: string,
+  limit = 120,
+  minDateStr?: string
+): Promise<any[]> {
   if (!db) return [];
   try {
+    const safeLimit = Math.min(200, Math.max(1, Number(limit || 120)));
+    const defaultMinDate = minDateStr || new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     let query =
-      "SELECT plan_json, status, quality_score, generated_caption, generated_media_url, facebook_post_id, published_at, retry_count, next_retry_at, error_message, processing_started_at FROM content_plans WHERE 1=1";
-    const binds: any[] = [];
+      "SELECT plan_json, status, quality_score, generated_caption, generated_media_url, facebook_post_id, published_at, retry_count, next_retry_at, error_message, processing_started_at FROM content_plans WHERE scheduled_for >= ?";
+    const binds: any[] = [`${defaultMinDate}T00:00:00`];
     if (brand && brand !== "All") {
-      query += " AND LOWER(brand) = LOWER(?)";
-      binds.push(brand);
+      query += " AND brand = ?";
+      binds.push(normalizeBrandName(brand));
     }
     if (status && status !== "All") {
       query += " AND status = ?";
       binds.push(status);
     }
-    query += " ORDER BY scheduled_for ASC";
+    query += " ORDER BY scheduled_for ASC LIMIT ?";
+    binds.push(safeLimit);
 
     const res = await db.prepare(query).bind(...binds).all();
     const plans: any[] = [];
@@ -395,20 +455,32 @@ export async function loadPlansFromD1(db?: D1DatabaseLike, brand?: string, statu
   }
 }
 
-export async function loadPendingPostPlansFromD1(db?: D1DatabaseLike, limit = 20): Promise<any[]> {
+export async function loadPendingPostPlansFromD1(
+  db?: D1DatabaseLike,
+  limit = 10,
+  minDateStr?: string,
+  maxDateStr?: string
+): Promise<any[]> {
   if (!db) return [];
   try {
+    const safeLimit = Math.min(25, Math.max(1, Number(limit || 10)));
+    const istToday = new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+    const minBound = `${minDateStr || addDaysIsoDate(istToday, -1)}T00:00:00`;
+    const maxBound = `${maxDateStr || addDaysIsoDate(istToday, 2)}T00:00:00`;
+
     const res = await db
       .prepare(
         `SELECT plan_json, status, quality_score, generated_caption, generated_media_url, facebook_post_id, published_at, retry_count, next_retry_at, error_message, processing_started_at
          FROM content_plans
          WHERE format = 'POST'
            AND status IN ('PLANNED', 'APPROVED', 'RETRYING', 'READY')
+           AND scheduled_for >= ?
+           AND scheduled_for < ?
            AND (facebook_post_id IS NULL OR facebook_post_id = '')
          ORDER BY scheduled_for ASC
          LIMIT ?`
       )
-      .bind(limit)
+      .bind(minBound, maxBound, safeLimit)
       .all();
     const plans: any[] = [];
     for (const row of res.results || []) {
@@ -491,16 +563,20 @@ export async function hasPlanForBrandFormatDateD1(
 ): Promise<boolean> {
   if (!db) return false;
   try {
+    const normalizedBrand = normalizeBrandName(brand);
+    const cleanDate = dateStr.slice(0, 10);
+    const nextDate = addDaysIsoDate(cleanDate, 1);
     const row = await db
       .prepare(
         `SELECT id FROM content_plans
-         WHERE LOWER(brand) = LOWER(?)
+         WHERE brand = ?
            AND format = ?
-           AND scheduled_for LIKE ?
-           AND status NOT IN ('CANCELLED', 'FAILED')
+           AND scheduled_for >= ?
+           AND scheduled_for < ?
+           AND status != 'CANCELLED'
          LIMIT 1`
       )
-      .bind(brand, format, `${dateStr}%`)
+      .bind(normalizedBrand, format, `${cleanDate}T00:00:00`, `${nextDate}T00:00:00`)
       .first<{ id: string }>();
     clearD1Error();
     return Boolean(row?.id);
@@ -513,23 +589,28 @@ export async function hasPlanForBrandFormatDateD1(
 
 export async function loadExistingPlanSlotKeysFromD1(
   minDateStr: string,
-  db?: D1DatabaseLike
+  db?: D1DatabaseLike,
+  daysAhead = 15
 ): Promise<Set<string>> {
   const keys = new Set<string>();
   if (!db) return keys;
   try {
+    const cleanMin = minDateStr.slice(0, 10);
+    const maxDate = addDaysIsoDate(cleanMin, Math.max(1, daysAhead) + 2);
     const res = await db
       .prepare(
-        `SELECT LOWER(brand) AS brand_lower, format, substr(scheduled_for, 1, 10) AS date_str
+        `SELECT brand, format, substr(scheduled_for, 1, 10) AS date_str
          FROM content_plans
          WHERE scheduled_for >= ?
-           AND status NOT IN ('CANCELLED', 'FAILED')`
+           AND scheduled_for < ?
+           AND status != 'CANCELLED'
+         LIMIT 400`
       )
-      .bind(`${minDateStr}T00:00:00`)
-      .all<{ brand_lower: string; format: string; date_str: string }>();
+      .bind(`${cleanMin}T00:00:00`, `${maxDate}T00:00:00`)
+      .all<{ brand: string; format: string; date_str: string }>();
     for (const row of res.results || []) {
-      if (row.brand_lower && row.format && row.date_str) {
-        keys.add(`${row.brand_lower}|${row.format}|${row.date_str}`);
+      if (row.brand && row.format && row.date_str) {
+        keys.add(`${row.brand.toLowerCase()}|${row.format}|${row.date_str}`);
       }
     }
     clearD1Error();
@@ -624,16 +705,18 @@ export async function saveQualityCheckToD1(check: any, db?: D1DatabaseLike): Pro
   }
 }
 
-export async function loadJobsFromD1(db?: D1DatabaseLike, brand?: string): Promise<any[]> {
+export async function loadJobsFromD1(db?: D1DatabaseLike, brand?: string, limit = 60): Promise<any[]> {
   if (!db) return [];
   try {
-    let query = "SELECT * FROM content_jobs WHERE 1=1";
+    const safeLimit = Math.min(150, Math.max(1, Number(limit || 60)));
+    let query = "SELECT * FROM content_jobs";
     const binds: any[] = [];
     if (brand && brand !== "All") {
-      query += " AND LOWER(brand) = LOWER(?)";
-      binds.push(brand);
+      query += " WHERE brand = ?";
+      binds.push(normalizeBrandName(brand));
     }
-    query += " ORDER BY updated_at DESC";
+    query += " ORDER BY updated_at DESC LIMIT ?";
+    binds.push(safeLimit);
     const res = await db.prepare(query).bind(...binds).all();
     const jobs: any[] = [];
     for (const row of res.results || []) {
@@ -659,9 +742,109 @@ export async function loadJobsFromD1(db?: D1DatabaseLike, brand?: string): Promi
         updatedAt: row.updated_at as string
       });
     }
+    clearD1Error();
     return jobs;
   } catch (err) {
+    recordD1Error("loadJobsFromD1", err);
     console.warn("loadJobsFromD1 warning:", err);
     return [];
   }
+}
+
+/**
+ * Bounded retention pruning to keep autoposter-db well under Cloudflare D1's
+ * 500 MB free-tier storage cap and prevent table scans from growing over time.
+ */
+export async function pruneOldD1Records(
+  db?: D1DatabaseLike,
+  retainDays = 14,
+  batchSize = 500
+): Promise<{
+  deletedPlans: number;
+  deletedCreativeDirections: number;
+  deletedJobs: number;
+  deletedMemory: number;
+  deletedQualityChecks: number;
+}> {
+  if (!db) {
+    return {
+      deletedPlans: 0,
+      deletedCreativeDirections: 0,
+      deletedJobs: 0,
+      deletedMemory: 0,
+      deletedQualityChecks: 0
+    };
+  }
+  const safeDays = Math.min(90, Math.max(3, Number(retainDays || 14)));
+  const safeBatch = Math.min(2000, Math.max(50, Number(batchSize || 500)));
+  const cutoffDate = new Date(Date.now() - safeDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const cutoffIso = `${cutoffDate}T00:00:00`;
+
+  const runDelete = async (sql: string, binds: any[]): Promise<number> => {
+    try {
+      const res = await db.prepare(sql).bind(...binds).run();
+      return Number(res?.meta?.changes ?? 0);
+    } catch (err) {
+      console.warn("pruneOldD1Records warning:", err);
+      return 0;
+    }
+  };
+
+  const deletedPlans = await runDelete(
+    `DELETE FROM content_plans
+     WHERE id IN (
+       SELECT id FROM content_plans
+       WHERE scheduled_for < ?
+       LIMIT ?
+     )`,
+    [cutoffIso, safeBatch]
+  );
+
+  const deletedCreativeDirections = await runDelete(
+    `DELETE FROM creative_directions
+     WHERE id IN (
+       SELECT id FROM creative_directions
+       WHERE created_at < ?
+       LIMIT ?
+     )`,
+    [cutoffDate, safeBatch]
+  );
+
+  const deletedJobs = await runDelete(
+    `DELETE FROM content_jobs
+     WHERE id IN (
+       SELECT id FROM content_jobs
+       WHERE updated_at < ?
+       LIMIT ?
+     )`,
+    [cutoffDate, safeBatch]
+  );
+
+  const deletedMemory = await runDelete(
+    `DELETE FROM content_memory
+     WHERE id IN (
+       SELECT id FROM content_memory
+       WHERE created_at < ?
+       LIMIT ?
+     )`,
+    [cutoffDate, safeBatch]
+  );
+
+  const deletedQualityChecks = await runDelete(
+    `DELETE FROM content_quality_checks
+     WHERE id IN (
+       SELECT id FROM content_quality_checks
+       WHERE evaluated_at < ?
+       LIMIT ?
+     )`,
+    [cutoffDate, safeBatch]
+  );
+
+  return {
+    deletedPlans,
+    deletedCreativeDirections,
+    deletedJobs,
+    deletedMemory,
+    deletedQualityChecks
+  };
 }

@@ -15,7 +15,14 @@ import { getMemoryStats, searchMemory } from "./content-memory";
 import { deriveStrategyRecommendations } from "./performance-intelligence";
 import { listJobs } from "./job-orchestrator";
 import { buildCaptionPrompt, buildImagePrompt } from "./prompt-engine";
-import { ensureContentEngineTables, getLastD1Error, loadJobsFromD1, updatePlanInD1 } from "./db";
+import {
+  ensureContentEngineTables,
+  ensurePerformanceIndexes,
+  getLastD1Error,
+  loadJobsFromD1,
+  pruneOldD1Records,
+  updatePlanInD1
+} from "./db";
 import { executeDailyQueue, executePlanItem, processContentEngineCron } from "./daily-executor";
 import {
   capturePublicOrigin,
@@ -58,7 +65,7 @@ contentEngineRoutes.get("/content-engine/status", async (c) => {
   const settings = await loadEngineSettings(c.env);
   const brands = listRegisteredBrands();
   const memoryStats = await getMemoryStats(undefined, c.env.DB);
-  const jobs = c.env.DB ? await loadJobsFromD1(c.env.DB) : listJobs();
+  const jobs = c.env.DB ? await loadJobsFromD1(c.env.DB, undefined, 60) : listJobs();
   const plans = listPlans();
 
   const lastD1Error = getLastD1Error();
@@ -443,11 +450,26 @@ contentEngineRoutes.get("/content-engine/jobs", async (c) => {
   const brand = c.req.query("brand");
   let jobs = listJobs(brand);
   if (c.env.DB) {
-    const d1Jobs = await loadJobsFromD1(c.env.DB, brand);
+    const d1Jobs = await loadJobsFromD1(c.env.DB, brand, 60);
     const jobMap = new Map();
     for (const j of d1Jobs) jobMap.set(j.id, j);
     for (const j of jobs) jobMap.set(j.id, j);
     jobs = Array.from(jobMap.values());
   }
   return c.json({ ok: true, jobs, total: jobs.length });
+});
+
+/**
+ * On-demand D1 maintenance: prune old records (> retainDays) and create composite performance indexes
+ */
+contentEngineRoutes.post("/content-engine/db/optimize", async (c) => {
+  if (!c.env.DB) return c.json({ ok: false, error: "D1 database binding is not configured." }, 503);
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { retainDays?: number; batchSize?: number };
+    const pruned = await pruneOldD1Records(c.env.DB, body.retainDays ?? 14, body.batchSize ?? 1000);
+    const indexes = await ensurePerformanceIndexes(c.env.DB);
+    return c.json({ ok: true, pruned, indexes });
+  } catch (err) {
+    return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+  }
 });

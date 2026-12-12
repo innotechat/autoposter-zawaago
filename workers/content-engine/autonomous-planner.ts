@@ -655,7 +655,7 @@ export async function ensureRollingPlans(
   const limit = Math.min(14, Math.max(1, daysAhead));
   let plansCreated = 0;
 
-  const existingKeys = await loadExistingPlanSlotKeysFromD1(todayIst, env.DB);
+  const existingKeys = await loadExistingPlanSlotKeysFromD1(todayIst, env.DB, limit);
   const hasSlot = (brand: string, format: string, dateStr: string) => {
     const key = `${brand.toLowerCase()}|${format}|${dateStr}`;
     if (existingKeys.has(key)) return true;
@@ -664,8 +664,7 @@ export async function ensureRollingPlans(
         p.brand.toLowerCase() === brand.toLowerCase() &&
         p.format === format &&
         p.scheduledFor?.startsWith(dateStr) &&
-        p.status !== "CANCELLED" &&
-        p.status !== "FAILED"
+        p.status !== "CANCELLED"
       ) {
         return true;
       }

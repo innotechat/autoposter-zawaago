@@ -131,10 +131,17 @@ export async function transitionJobState(
 
   if (!job && db) {
     try {
-      const row = await db
-        .prepare(`SELECT * FROM content_jobs WHERE id = ? OR plan_id = ? ORDER BY updated_at DESC LIMIT 1`)
-        .bind(jobId, jobId.startsWith("job-") ? jobId.slice(4) : jobId)
+      let row = await db
+        .prepare(`SELECT * FROM content_jobs WHERE id = ? LIMIT 1`)
+        .bind(jobId)
         .first<any>();
+      if (!row?.id) {
+        const lookupPlanId = jobId.startsWith("job-") ? jobId.slice(4) : jobId;
+        row = await db
+          .prepare(`SELECT * FROM content_jobs WHERE plan_id = ? ORDER BY updated_at DESC LIMIT 1`)
+          .bind(lookupPlanId)
+          .first<any>();
+      }
       if (row?.id) {
         job = mapD1RowToJob(row);
         IN_MEMORY_JOBS.set(job.id, job);

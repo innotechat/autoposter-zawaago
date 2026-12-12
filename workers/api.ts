@@ -216,7 +216,12 @@ apiRoutes.get("/autoposter/health", async (c) => {
       await c.env.DB.prepare("SELECT 1").first();
       dbReachable = true;
       const schemaReady = await ensureContentEngineTables(c.env.DB);
-      const row = await c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM content_plans").first<{ cnt?: number }>();
+      const minDate = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const row = await c.env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM content_plans WHERE scheduled_for >= ? LIMIT 200)"
+      )
+        .bind(`${minDate}T00:00:00`)
+        .first<{ cnt?: number }>();
       if (row && typeof row.cnt === "number") {
         d1PlansCount = row.cnt;
         dbSchemaOk = schemaReady;

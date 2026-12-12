@@ -116,16 +116,20 @@ export async function isDailySlotAlreadyPublished(
 
   if (env.DB) {
     try {
+      const exactBrand = safeBrand === "innotech" || safeBrand === "inno-tech" ? "InnoTech" : safeBrand === "zawaago" ? "Zawaago" : brand.trim();
+      const [y, m, d] = cleanDate.split("-").map((n) => Number(n));
+      const nextDate = new Date(Date.UTC(y, (m || 1) - 1, d || 1) + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
       const row = await env.DB.prepare(
         `SELECT id, facebook_post_id, published_at
          FROM content_plans
-         WHERE LOWER(brand) = LOWER(?)
+         WHERE brand = ?
            AND format = ?
-           AND scheduled_for LIKE ?
+           AND scheduled_for >= ?
+           AND scheduled_for < ?
            AND (status = 'PUBLISHED' OR (facebook_post_id IS NOT NULL AND facebook_post_id != ''))
          LIMIT 1`
       )
-        .bind(brand, format.toUpperCase(), `${cleanDate}%`)
+        .bind(exactBrand, format.toUpperCase(), `${cleanDate}T00:00:00`, `${nextDate}T00:00:00`)
         .first<{ id?: string; facebook_post_id?: string; published_at?: string }>();
       if (row?.id) {
         const pubAt = row.published_at || new Date().toISOString();

@@ -9,6 +9,13 @@ import type {
 } from "./types";
 import { computeSemanticFingerprint, extractTopicStem } from "./topic-engine";
 
+function normalizeBrandExact(brand: string): string {
+  const lower = String(brand || "").trim().toLowerCase();
+  if (lower === "innotech" || lower === "inno tech") return "InnoTech";
+  if (lower === "zawaago") return "Zawaago";
+  return String(brand || "").trim();
+}
+
 // In-memory persistent cache for instant edge access and offline fallback
 const IN_MEMORY_STORE: ContentMemoryRecord[] = [];
 
@@ -108,14 +115,15 @@ export async function queryRecentHistory(
 ): Promise<ContentMemoryRecord[]> {
   const cutoff = new Date(Date.now() - daysWindow * 24 * 60 * 60 * 1000).toISOString();
 
-  // Try D1 first
+  // Try D1 first (uses idx_memory_brand_created)
   if (db) {
     try {
+      const exactBrand = normalizeBrandExact(brand);
       const res = await db
         .prepare(
-          `SELECT * FROM content_memory WHERE LOWER(brand) = LOWER(?) AND created_at >= ? ORDER BY created_at DESC LIMIT 100`
+          `SELECT * FROM content_memory WHERE brand = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 40`
         )
-        .bind(brand, cutoff)
+        .bind(exactBrand, cutoff)
         .all<any>();
 
       if (res && res.results && res.results.length > 0) {
@@ -158,11 +166,12 @@ export async function getRecentVisualFamilies(
 ): Promise<{ visualFamily: VisualFamily; createdAt: string }[]> {
   if (db) {
     try {
+      const exactBrand = normalizeBrandExact(brand);
       const res = await db
         .prepare(
-          `SELECT visual_family, created_at FROM content_memory WHERE LOWER(brand) = LOWER(?) ORDER BY created_at DESC LIMIT ?`
+          `SELECT visual_family, created_at FROM content_memory WHERE brand = ? ORDER BY created_at DESC LIMIT ?`
         )
-        .bind(brand, limit)
+        .bind(exactBrand, Math.min(30, Math.max(1, limit)))
         .all<{ visual_family: string; created_at: string }>();
 
       if (res && res.results && res.results.length > 0) {
@@ -198,12 +207,12 @@ export async function searchMemory(
       const conditions: string[] = [];
 
       if (brand && brand !== "All") {
-        conditions.push(`LOWER(brand) = LOWER(?)`);
-        params.push(brand);
+        conditions.push(`brand = ?`);
+        params.push(normalizeBrandExact(brand));
       }
 
       if (cleanQ) {
-        conditions.push(`(LOWER(topic) LIKE ? OR LOWER(angle) LIKE ? OR LOWER(hook) LIKE ? OR LOWER(visual_family) LIKE ?)`);
+        conditions.push(`(topic LIKE ? OR angle LIKE ? OR hook LIKE ? OR visual_family LIKE ?)`);
         const like = `%${cleanQ}%`;
         params.push(like, like, like, like);
       }
@@ -211,7 +220,7 @@ export async function searchMemory(
       if (conditions.length > 0) {
         sql += ` WHERE ` + conditions.join(" AND ");
       }
-      sql += ` ORDER BY created_at DESC LIMIT 60`;
+      sql += ` ORDER BY created_at DESC LIMIT 40`;
 
       const res = await db.prepare(sql).bind(...params).all<any>();
       if (res && res.results) {

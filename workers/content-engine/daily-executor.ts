@@ -10,6 +10,7 @@ import {
   getPlanFromD1,
   loadPendingPostPlansFromD1,
   loadPlansFromD1,
+  pruneOldD1Records,
   recoverStaleGeneratingPlansD1,
   saveQualityCheckToD1,
   updatePlanInD1
@@ -22,6 +23,7 @@ import {
 } from "./daily-lock";
 import { markContentMemoryPublished } from "./content-memory";
 import {
+  addDaysToDateString,
   getIstDateString,
   loadEngineSettings,
   resolvePublicOrigin,
@@ -1003,7 +1005,7 @@ export async function executeDailyQueue(
   results: ExecutionResult[];
 }> {
   const targetDate = dateStr || getIstDateString();
-  let plans = (env.DB ? await loadPlansFromD1(env.DB) : []).filter(
+  let plans = (env.DB ? await loadPlansFromD1(env.DB, undefined, undefined, 40, targetDate) : []).filter(
     (p: any) => p.scheduledFor && p.scheduledFor.startsWith(targetDate)
   );
 
@@ -1129,7 +1131,10 @@ export async function processContentEngineCron(
     await syncPlansWithD1(env.DB);
   }
 
+  const todayIst = getIstDateString(now);
   let rolling = { datesChecked: 0, plansCreated: 0 };
+  let rollingCheckedToday = false;
+  let prunedToday = false;
   let processedPosts = 0;
   let publishedPosts = 0;
   let scheduledPosts = 0;
@@ -1137,9 +1142,26 @@ export async function processContentEngineCron(
   let cronError = "";
 
   try {
-    rolling = await ensureRollingPlans(env, settings.autoPlanRollingDays);
+    // Run rolling strategy planner at most once per IST day to save D1 rows read
+    if (settings.lastRollingPlanDateIst !== todayIst) {
+      rolling = await ensureRollingPlans(env, settings.autoPlanRollingDays);
+      rollingCheckedToday = true;
+    }
 
-    const allPlans = env.DB ? await loadPendingPostPlansFromD1(env.DB, 20) : [];
+    // Run bounded daily retention cleanup once per IST day to stay well under D1 500 MB cap
+    if (env.DB && settings.lastPruneDateIst !== todayIst) {
+      await pruneOldD1Records(env.DB, 14, 500);
+      prunedToday = true;
+    }
+
+    const allPlans = env.DB
+      ? await loadPendingPostPlansFromD1(
+          env.DB,
+          10,
+          addDaysToDateString(todayIst, -1),
+          addDaysToDateString(todayIst, 2)
+        )
+      : [];
     const preGenMs = (settings.preGenerateMinutes || 30) * 60_000;
     const maxGracePastMs = 12 * 60 * 60_000; // Do not auto-fire posts older than 12 hours past schedule
     const nowMs = now.getTime();
@@ -1162,7 +1184,7 @@ export async function processContentEngineCron(
     const seenSlotKeys = new Set<string>();
     const eligiblePosts: UnifiedContentPlan[] = [];
     for (const p of rawEligible) {
-      const slotDate = (p.scheduledFor || getIstDateString(now)).slice(0, 10);
+      const slotDate = (p.scheduledFor || todayIst).slice(0, 10);
       const slotKey = `${p.brand.toLowerCase()}|${p.format}|${slotDate}`;
       if (seenSlotKeys.has(slotKey)) continue;
       seenSlotKeys.add(slotKey);
@@ -1175,7 +1197,7 @@ export async function processContentEngineCron(
     }
 
     for (const plan of eligiblePosts) {
-      const slotDate = (plan.scheduledFor || getIstDateString(now)).slice(0, 10);
+      const slotDate = (plan.scheduledFor || todayIst).slice(0, 10);
       const dailyPub = await isDailySlotAlreadyPublished(env, plan.brand, "POST", slotDate);
       if (dailyPub.published) {
         const syncPatch: Partial<UnifiedContentPlan> = {
@@ -1218,6 +1240,8 @@ export async function processContentEngineCron(
 
   const lastRunMs = settings.lastCronRunAt ? new Date(settings.lastCronRunAt).getTime() : 0;
   const shouldPersistHeartbeat =
+    rollingCheckedToday ||
+    prunedToday ||
     rolling.plansCreated > 0 ||
     processedPosts > 0 ||
     recoveredLocks > 0 ||
@@ -1227,11 +1251,13 @@ export async function processContentEngineCron(
     now.getTime() - lastRunMs >= 60 * 60_000;
 
   if (shouldPersistHeartbeat) {
-    const summary = `IST ${getIstDateString(now)}: planned=${rolling.plansCreated}, processed=${processedPosts}, scheduled=${scheduledPosts}, published=${publishedPosts}, failed=${failedPosts}`;
+    const summary = `IST ${todayIst}: planned=${rolling.plansCreated}, processed=${processedPosts}, scheduled=${scheduledPosts}, published=${publishedPosts}, failed=${failedPosts}`;
     await saveEngineSettings(env, {
       lastCronRunAt: nowIso,
       lastCronSummary: summary,
-      lastCronError: cronError || undefined
+      lastCronError: cronError || undefined,
+      ...(rollingCheckedToday ? { lastRollingPlanDateIst: todayIst } : {}),
+      ...(prunedToday ? { lastPruneDateIst: todayIst } : {})
     });
   }
 
